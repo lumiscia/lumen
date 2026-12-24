@@ -165,7 +165,8 @@ fn scene_shader_matches_its_rust_constants_and_the_3d_crates_layout() {
         FLAG_MASK, FLAG_METALLIC_ROUGHNESS_MAP, FLAG_MIRRORED, FLAG_NORMAL_MAP, FLAG_OCCLUSION_MAP,
         FLAG_PART, FLAG_PROJECTED, FLAG_RASTER, FLAG_RECEIVE_SHADOWS, FLAG_SHADOW_CATCHER,
         FLAG_SHEEN_COLOR_MAP, FLAG_SHEEN_ROUGHNESS_MAP, FLAG_SKINNED, FLAG_UNLIT,
-        FLAG_VERTEX_COLORS, LIGHT_DIRECTIONAL, LIGHT_POINT, LIGHT_SPOT, MORPH_DELTA_WORDS, SHADER,
+        FLAG_VERTEX_COLORS, LIGHT_DIRECTIONAL, LIGHT_POINT, LIGHT_RECT, LIGHT_SPOT,
+        MORPH_DELTA_WORDS, SHADER,
     };
 
     assert_layout(
@@ -205,6 +206,8 @@ fn scene_shader_matches_its_rust_constants_and_the_3d_crates_layout() {
         ("LIGHT_DIRECTIONAL", LIGHT_DIRECTIONAL),
         ("LIGHT_POINT", LIGHT_POINT),
         ("LIGHT_SPOT", LIGHT_SPOT),
+        ("LIGHT_RECT", LIGHT_RECT),
+        ("LTC_TABLE_SIZE", lumen_3d::LTC_TABLE_SIZE as u32),
     ] {
         assert_eq!(literal(&module, name), Literal::U32(value), "`{name}`");
     }

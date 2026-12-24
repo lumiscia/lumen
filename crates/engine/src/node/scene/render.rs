@@ -80,6 +80,7 @@ const LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::staged(33, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
     LayoutEntry::staged(34, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
     LayoutEntry::staged(35, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(38, wgpu::ShaderStages::FRAGMENT, LayoutKind::Storage),
 ];
 /// What drawing depth or normals binds: the vertices, what cuts out masked and blended surfaces,
 /// and the normal map.
@@ -505,6 +506,7 @@ pub(crate) const FLAG_NORMAL_RASTER: u32 = 4194304;
 pub(crate) const LIGHT_DIRECTIONAL: u32 = 0;
 pub(crate) const LIGHT_POINT: u32 = 1;
 pub(crate) const LIGHT_SPOT: u32 = 2;
+pub(crate) const LIGHT_RECT: u32 = 3;
 
 /// Keep in sync with `Globals` in `scene.wgsl`.
 #[repr(C)]
@@ -523,7 +525,8 @@ pub(crate) struct GpuGlobals {
     pub(crate) tone_mapping: u32,
     pub(crate) exposure: f32,
     pub(crate) supersample: u32,
-    _pad: u32,
+    /// Rect lights, which follow the others in the light table.
+    pub(crate) rect_lights: u32,
     pub(crate) camera_right: [f32; 3],
     pub(crate) depth_near: f32,
     pub(crate) camera_up: [f32; 3],
@@ -629,6 +632,11 @@ pub(crate) struct GpuLight {
     pub(crate) shadow: i32,
     pub(crate) shadow_softness: f32,
     pub(crate) shadow_distance: f32,
+    /// A rect light's [`lumen_3d::Light::half_sides`].
+    pub(crate) half_width: [f32; 3],
+    _pad0: f32,
+    pub(crate) half_height: [f32; 3],
+    _pad1: f32,
 }
 
 /// Keep in sync with `ShadowView` in `scene.wgsl`.
@@ -933,9 +941,11 @@ fn needs_bounds(scene: &lumen_3d::Scene<GpuMesh, TexRef>) -> bool {
 /// Direct lights as the shaders read them, with the shadow atlas they cast into.
 struct DirectLights {
     atlas: Option<ShadowAtlas>,
-    /// One per light, or one unread for none, since a storage binding can't be empty.
+    /// One per light, rect lights last, or one unread for none, since a storage binding can't be
+    /// empty.
     lights: Res,
-    count: u32,
+    /// The lights before the rect lights, and the rect lights.
+    count: [u32; 2],
 }
 
 /// Draws that replace what is behind them, whatever the object's blending: depth and normals,
@@ -1195,12 +1205,14 @@ fn sampler_descriptor(sampler: &Sampler) -> wgpu::SamplerDescriptor<'static> {
 
 /// `light`, whose shadows start at `shadow` among the shadow views, if it has any.
 fn gpu_light(light: &lumen_3d::Light, shadow: Option<u32>) -> GpuLight {
+    let [half_width, half_height] = light.half_sides();
     GpuLight {
         position: light.position.into(),
         kind: match light.kind {
             LightKind::Directional => LIGHT_DIRECTIONAL,
             LightKind::Point => LIGHT_POINT,
             LightKind::Spot => LIGHT_SPOT,
+            LightKind::Rect => LIGHT_RECT,
             LightKind::Ambient => unreachable!("ambient light is summed, not drawn"),
         },
         direction: light.direction.into(),
@@ -1211,6 +1223,10 @@ fn gpu_light(light: &lumen_3d::Light, shadow: Option<u32>) -> GpuLight {
         shadow: shadow.map_or(-1, |view| view as i32),
         shadow_softness: light.shadow.map_or(0.0, |shadow| shadow.softness),
         shadow_distance: light.shadow.map_or(0.0, |shadow| shadow.distance),
+        half_width: half_width.into(),
+        _pad0: 0.0,
+        half_height: half_height.into(),
+        _pad1: 0.0,
     }
 }
 
@@ -1269,6 +1285,23 @@ pub(super) fn render_error(node_id: crate::node::NodeId, details: String) -> Lum
     RenderError::evaluating::<Render3d>(node_id, details).into()
 }
 
+/// What `build` builds, with the scene shader's rect-light shading when `rect_lights`, which
+/// other scenes' programs leave out.
+fn lit_program(
+    cx: &mut FrameCx<'_>,
+    rect_lights: bool,
+    build: impl FnOnce(&mut FrameCx<'_>) -> crate::Result<lumen_gpu::ProgramRef>,
+) -> crate::Result<lumen_gpu::ProgramRef> {
+    if !rect_lights {
+        return build(cx);
+    }
+    let blend = cx.composition().blend_space();
+    cx.rec.set_overrides(blend.rect_light_overrides());
+    let built = build(cx);
+    cx.rec.set_overrides(blend.pipeline_overrides());
+    built
+}
+
 /// Whether `flag` may be on at some frame.
 fn may(flag: &Deferred<bool>) -> bool {
     !matches!(flag, Deferred::Value(false))
@@ -1288,9 +1321,11 @@ pub(crate) fn light_programs(light: &Light3d, programs: &mut Programs<'_>) -> cr
 
 /// Builds the programs summing the views through `camera`'s lens, and those drawing a view of a
 /// scene with displayed colour and no mattes, shadow catchers included, when its `f_stop` may be
-/// above 0. Views with mattes, masked surfaces and those with a sheen build theirs when first drawn.
+/// above 0. The views are of a scene with rect lights when `rect_lights`. Views with mattes, masked
+/// surfaces and those with a sheen build theirs when first drawn.
 pub(crate) fn lens_programs(
     camera: &super::Camera3d,
+    rect_lights: bool,
     programs: &mut Programs<'_>,
 ) -> crate::Result<()> {
     if lens_may_open(camera) {
@@ -1301,13 +1336,16 @@ pub(crate) fn lens_programs(
         let catchers = [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None]
             .map(|cull| (replace_spec(cull), CATCHER_VARIANT));
         let lit = VARIANTS.map(|(depth, cull)| (spec(depth, cull), 0));
-        for (target, variant) in lit.into_iter().chain(catchers) {
-            let target = RenderTargetSpec {
-                extra_targets,
-                ..target
-            };
-            programs.render(split, target, variant)?;
-        }
+        programs.lit(rect_lights, |programs| {
+            for (target, variant) in lit.into_iter().chain(catchers) {
+                let target = RenderTargetSpec {
+                    extra_targets,
+                    ..target
+                };
+                programs.render(split, target, variant)?;
+            }
+            Ok(())
+        })?;
         programs.render(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?;
     }
     Ok(())
@@ -1332,69 +1370,207 @@ pub(crate) fn catcher_programs(
     Ok(())
 }
 
-/// Builds the programs of the surface shaders of the materials the scene `scene` holds: the lit
-/// draw's with `mattes` mattes when it is drawn, and split without mattes when a camera's lens may
-/// open, as [`lens_programs`] builds them, those of `data` outputs, and the shadow program when a
-/// light may cast shadows. The scenes of a clip's templates build theirs when first drawn, as
-/// masked surfaces do.
+/// What the scene nodes a `render_3d` draws hold that its programs depend on.
+#[derive(Default)]
+struct SceneNodes<'a> {
+    /// Materials with a surface shader.
+    shaded: Vec<&'a Material3d>,
+    /// Every material, for its shadow catcher programs.
+    materials: Vec<&'a Material3d>,
+    cameras: Vec<&'a super::Camera3d>,
+    /// Whether a light may cast shadows.
+    shadows: bool,
+    rect_lights: bool,
+}
+
+impl<'a> SceneNodes<'a> {
+    /// The nodes the scene `scene` reaches in `graph`.
+    fn of(graph: &'a crate::graph::Graph, scene: NodeId) -> Self {
+        let mut nodes = Self::default();
+        let mut reached = std::collections::HashSet::new();
+        let mut pending = vec![scene];
+        while let Some(id) = pending.pop() {
+            let Some(node) = graph.nodes.get(&id).filter(|_| reached.insert(id)) else {
+                continue;
+            };
+            match node {
+                NodeKind::Material3d(material) => {
+                    nodes.materials.push(material);
+                    if material.shared.is_some() {
+                        nodes.shaded.push(material);
+                    }
+                }
+                NodeKind::Light3d(light) => {
+                    nodes.shadows |= may(&light.params.cast_shadows);
+                    nodes.rect_lights |=
+                        matches!(light.params.light, super::Light3dKindDelegate::Rect);
+                }
+                NodeKind::Camera3d(camera) => nodes.cameras.push(camera),
+                _ => {}
+            }
+            pending.extend(
+                node.input_ports()
+                    .into_iter()
+                    .flatten()
+                    .map(|input| input.node),
+            );
+        }
+        nodes
+    }
+
+    /// Whether `output`'s programs shade rect lights.
+    fn lights_rects(&self, output: Render3dOutput) -> bool {
+        self.rect_lights
+            && !matches!(
+                output,
+                Render3dOutput::Depth | Render3dOutput::Normal | Render3dOutput::Albedo
+            )
+    }
+
+    fn lens(&self) -> bool {
+        self.cameras.iter().any(|camera| lens_may_open(camera))
+    }
+}
+
+/// Builds the programs of the surface shaders of `nodes`' materials: the lit draw's with `mattes`
+/// mattes when it is drawn, and split without mattes when a camera's lens may open, as
+/// [`lens_programs`] builds them, and those of `data` outputs. The scenes of a clip's templates
+/// build theirs when first drawn, as masked surfaces do.
 fn surface_programs(
     programs: &mut Programs<'_>,
-    scene: NodeId,
+    nodes: &SceneNodes<'_>,
     mattes: Option<usize>,
-    data: &[&'static RenderProgram],
+    data: &[Render3dOutput],
 ) -> crate::Result<()> {
-    let graph = programs.graph();
-    let mut materials = Vec::new();
-    let (mut shadows, mut lens) = (false, false);
-    let mut reached = std::collections::HashSet::new();
-    let mut pending = vec![scene];
-    while let Some(id) = pending.pop() {
-        let Some(node) = graph.nodes.get(&id).filter(|_| reached.insert(id)) else {
-            continue;
-        };
-        match node {
-            NodeKind::Material3d(material) if material.shared.is_some() => materials.push(material),
-            NodeKind::Light3d(light) => shadows |= may(&light.params.cast_shadows),
-            NodeKind::Camera3d(camera) => lens |= lens_may_open(camera),
-            _ => {}
-        }
-        pending.extend(
-            node.input_ports()
-                .into_iter()
-                .flatten()
-                .map(|input| input.node),
-        );
-    }
-    for material in materials {
+    let lens = nodes.lens();
+    for material in &nodes.shaded {
         let shader = material.shared.as_deref().expect("a surface shader");
         let at = (material.id, Material3d::KIND);
         let lit = mattes.map(|mattes| (mattes, false));
         let split = (lens && mattes.is_some()).then_some((0, true));
         for (names, split) in lit.into_iter().chain(split) {
             let extra_targets = lit_row(names, split).1;
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                let program = &surface_lit_programs(names, split)[0];
-                programs.dynamic_render(at, program, shader, target)?;
-            }
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    let program = &surface_lit_programs(names, split)[0];
+                    programs.dynamic_render(at, program, shader, target)?;
+                }
+                Ok(())
+            })?;
         }
-        for program in data {
-            for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
-                programs.dynamic_render(at, program, shader, replace_spec(cull))?;
-            }
+        for &output in data {
+            let Some([_, program]) = data_program(output) else {
+                continue;
+            };
+            programs.lit(nodes.lights_rects(output), |programs| {
+                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                    programs.dynamic_render(at, program, shader, replace_spec(cull))?;
+                }
+                Ok(())
+            })?;
         }
-        if shadows && may(&material.params.cast_shadows) {
+    }
+    Ok(())
+}
+
+/// Builds the shadow programs of `nodes`' surface shaders when a light may cast shadows.
+fn surface_shadow_programs(
+    programs: &mut Programs<'_>,
+    nodes: &SceneNodes<'_>,
+) -> crate::Result<()> {
+    if !nodes.shadows {
+        return Ok(());
+    }
+    for material in &nodes.shaded {
+        if may(&material.params.cast_shadows) {
+            let shader = material.shared.as_deref().expect("a surface shader");
             let target = RenderTargetSpec::depth_only(DepthTest::Write, None);
-            programs.dynamic_render(at, &SURFACE_SHADOW, shader, target)?;
+            programs.dynamic_render(
+                (material.id, Material3d::KIND),
+                &SURFACE_SHADOW,
+                shader,
+                target,
+            )?;
         }
     }
     Ok(())
 }
 
 impl Render3d {
+    /// Builds the programs drawing the scene `nodes` lit and its data outputs, those of a scene
+    /// with rect lights with their shading. The cameras and materials of a scene with rect lights
+    /// build their plain programs too, which go unused.
+    fn lit_programs(
+        &self,
+        programs: &mut Programs<'_>,
+        nodes: &SceneNodes<'_>,
+    ) -> crate::Result<()> {
+        let reads: Vec<_> = Render3dOutput::of_ports(programs.reads()).collect();
+        // Colour and mattes, read together or alone, draw from one lit draw.
+        let mattes = match reads.contains(&Render3dOutput::Matte) {
+            true => self.params.mattes.0.len(),
+            false => 0,
+        };
+        let color = reads.contains(&Render3dOutput::Color);
+        let mut lit = false;
+        let mut surface_data = Vec::new();
+        for output in reads {
+            if let Some([data_program, _]) = data_program(output) {
+                programs.lit(nodes.lights_rects(output), |programs| {
+                    for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                        programs.render(data_program, replace_spec(cull), 0)?;
+                    }
+                    Ok(())
+                })?;
+                surface_data.push(output);
+                if output == Render3dOutput::Depth {
+                    programs.compute(&SCENE_3D_DEPTH_STORE)?;
+                }
+                continue;
+            }
+            if std::mem::replace(&mut lit, true) {
+                continue;
+            }
+            let (shader, _, extra_targets) = lit_programs(mattes, false, false);
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    programs.render(shader, target, 0)?;
+                }
+                Ok(())
+            })?;
+            crate::gpu::mips::programs(programs)?;
+            // Mattes read alone resolve no colour and draw no background.
+            if color {
+                if self.may_show_background() {
+                    programs.render(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
+                }
+                programs.compute(&SCENE_3D_RESOLVE)?;
+            }
+            if mattes > 0 {
+                programs.compute(&SCENE_3D_MATTE_RESOLVE)?;
+            }
+        }
+        if nodes.rect_lights && lit {
+            for camera in &nodes.cameras {
+                lens_programs(camera, true, programs)?;
+            }
+            programs.lit(true, |programs| {
+                nodes.materials.iter().try_for_each(|material| {
+                    catcher_programs(&material.params.shadow_catcher, programs)
+                })
+            })?;
+        }
+        surface_programs(programs, nodes, lit.then_some(mattes), &surface_data)
+    }
+
     /// What the default `output` is: the output the `output` param selects.
     fn default_output(&self) -> Render3dOutput {
         match self.params.output {
@@ -1472,7 +1648,7 @@ impl Render3d {
                 data == Render3dOutput::Light,
             )
         });
-        let light_count = direct.as_ref().map_or(0, |direct| direct.count);
+        let light_count = direct.as_ref().map_or([0; 2], |direct| direct.count);
         let atlas = direct.as_ref().and_then(|direct| direct.atlas.as_ref());
         let globals = cx.rec.uniform(&globals(
             &camera,
@@ -1517,10 +1693,10 @@ impl Render3d {
             .acquire(size, DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
         for (drawn, (run, &run_tables)) in draws.runs.iter().zip(&tables.runs).enumerate() {
             let spec = replace_spec(cull(&run.key, &camera));
-            let program = match run.key.shader {
-                Some(index) => surfaces.program(cx, index, surface_program, spec)?,
-                None => cx.render_program(data_program, spec, 0)?,
-            };
+            let program = lit_program(cx, light_count[1] > 0, |cx| match run.key.shader {
+                Some(index) => surfaces.program(cx, index, surface_program, spec),
+                None => cx.render_program(data_program, spec, 0),
+            })?;
             let raster_sampler = plain_raster_sampler(cx, &run.key, clamp);
             let mut bindings = vec![(0, globals)];
             bindings.extend(run_bindings(
@@ -1610,7 +1786,7 @@ impl Render3d {
         {
             self.warn_dropped_shadows(cx, collected, atlas);
         }
-        let mut lights: Vec<GpuLight> = lighting
+        let (rects, mut lights): (Vec<GpuLight>, Vec<GpuLight>) = lighting
             .direct
             .iter()
             .enumerate()
@@ -1620,8 +1796,9 @@ impl Render3d {
                     atlas.as_ref().and_then(|atlas| atlas.first_view[index]),
                 )
             })
-            .collect();
-        let count = lights.len() as u32;
+            .partition(|light| light.kind == LIGHT_RECT);
+        let count = [lights.len() as u32, rects.len() as u32];
+        lights.extend(rects);
         if lights.is_empty() {
             lights.push(GpuLight::zeroed());
         }
@@ -1668,53 +1845,12 @@ impl RecordNode for Render3d {
     /// for those drawing shadow maps and catchers, which the lights and surfaces asking for them
     /// build. Masked surfaces and those with a sheen build their programs when first drawn.
     fn programs(&self, programs: &mut Programs<'_>) -> crate::Result<()> {
-        let reads: Vec<_> = Render3dOutput::of_ports(programs.reads()).collect();
-        // Colour and mattes, read together or alone, draw from one lit draw.
-        let mattes = match reads.contains(&Render3dOutput::Matte) {
-            true => self.params.mattes.0.len(),
-            false => 0,
-        };
-        let color = reads.contains(&Render3dOutput::Color);
-        let mut lit = false;
-        let mut surface_data = Vec::new();
-        for output in reads {
-            if let Some([data_program, surface_program]) = data_program(output) {
-                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
-                    programs.render(data_program, replace_spec(cull), 0)?;
-                }
-                surface_data.push(surface_program);
-                if output == Render3dOutput::Depth {
-                    programs.compute(&SCENE_3D_DEPTH_STORE)?;
-                }
-                continue;
-            }
-            if std::mem::replace(&mut lit, true) {
-                continue;
-            }
-            let (shader, _, extra_targets) = lit_programs(mattes, false, false);
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                programs.render(shader, target, 0)?;
-            }
-            crate::gpu::mips::programs(programs)?;
-            // Mattes read alone resolve no colour and draw no background.
-            if color {
-                if self.may_show_background() {
-                    programs.render(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
-                }
-                programs.compute(&SCENE_3D_RESOLVE)?;
-            }
-            if mattes > 0 {
-                programs.compute(&SCENE_3D_MATTE_RESOLVE)?;
-            }
-        }
-        if let Some(scene) = self.scene {
-            surface_programs(programs, scene.node, lit.then_some(mattes), &surface_data)?;
-        }
-        Ok(())
+        let graph = programs.graph();
+        let nodes = self.scene.map_or_else(SceneNodes::default, |scene| {
+            SceneNodes::of(graph, scene.node)
+        });
+        self.lit_programs(programs, &nodes)?;
+        surface_shadow_programs(programs, &nodes)
     }
 
     /// Reads of `output` read what the `output` param selects.
@@ -1961,6 +2097,13 @@ impl Render3d {
             sampler: environment_sampler,
             brdf: environment_brdf,
         } = environment_bindings;
+        // Rect lights read the LTC table, which binds the lights in its place without them.
+        let ltc = if light_count[1] > 0 {
+            let (rec, cache) = cx.scene_cache();
+            Res::Buffer(cache.environments.ltc(rec))
+        } else {
+            lights
+        };
 
         // A pinhole records each run as it is built; a lens keeps them to record once per view.
         let mut lit_draws = Vec::with_capacity(if lens.is_empty() { 0 } else { draws.runs.len() });
@@ -1981,16 +2124,16 @@ impl Render3d {
                 ..target
             };
             let masked_run = run.key.masked && !run.key.shadow_catcher;
-            let program = match run.key.shader {
+            let program = lit_program(cx, light_count[1] > 0, |cx| match run.key.shader {
                 Some(index) => {
                     let program = &surface_lit_programs(mattes, split)[usize::from(masked_run)];
-                    surfaces.program(cx, index, program, target)?
+                    surfaces.program(cx, index, program, target)
                 }
                 None => {
                     let (lit, masked, _) = lit_programs(mattes, split, run.key.sheen);
-                    cx.render_program(if masked_run { masked } else { lit }, target, variant)?
+                    cx.render_program(if masked_run { masked } else { lit }, target, variant)
                 }
-            };
+            })?;
             let sampler = |cx: &mut FrameCx<'_>, texture: TexRef| {
                 if run.key.nearest {
                     nearest_sampler(cx)
@@ -2012,6 +2155,7 @@ impl Render3d {
                 (24, Res::Tex(environment_map)),
                 (26, Res::Sampler(environment_sampler)),
                 (27, environment_brdf),
+                (38, ltc),
             ];
             bindings.extend(run_bindings(
                 run,
@@ -2980,10 +3124,11 @@ fn gpu_environment(
     }
 }
 
+/// The globals with `[light_count, rect_lights]` lights.
 fn globals(
     camera: &Camera,
     aspect: f32,
-    light_count: u32,
+    [light_count, rect_lights]: [u32; 2],
     lighting: &Lighting,
     params: &super::Render3dParams,
     fog: [f32; 4],
@@ -3005,7 +3150,7 @@ fn globals(
         tone_mapping: params.tone_mapping as u32,
         exposure: (params.exposure as f32).exp2(),
         supersample,
-        _pad: 0,
+        rect_lights,
         camera_right: axis(lumen_3d::glam::Vec3::X).into(),
         depth_near,
         camera_up: axis(lumen_3d::glam::Vec3::Y).into(),

@@ -6672,7 +6672,7 @@
                       }
                     ],
                     "default": false,
-                    "description": "Casts shadows from objects that block it onto those behind them. A scene draws shadows for\nits first 8 lights that cast them, in the order its scene inputs are wired, and warns\nabout the rest. A spot light's shadows reach 170° across at most.",
+                    "description": "Casts shadows from objects that block it onto those behind them. A scene draws shadows for\nits first 8 lights that cast them, in the order its scene inputs are wired, and warns\nabout the rest. A spot light's shadows reach 170° across at most. A rect light's are cast\nfrom its centre over as much of what is in front of it as the camera sees, up to 170°\nacross, as sharp as `shadow_softness` says rather than softer for a larger light.",
                     "title": "Cast Shadows",
                     "x-lumen-kind": "bool",
                     "x-lumen-readType": "boolean"
@@ -6695,6 +6695,25 @@
                     "x-lumen-kind": "color",
                     "x-lumen-readType": "color"
                   },
+                  "height": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/expression"
+                      }
+                    ],
+                    "default": 1.0,
+                    "description": "A rect light's height along its Y, in world units.",
+                    "title": "Height",
+                    "x-lumen-constraints": {
+                      "min": 0.0,
+                      "step": 0.1
+                    },
+                    "x-lumen-kind": "float",
+                    "x-lumen-readType": "number"
+                  },
                   "intensity": {
                     "anyOf": [
                       {
@@ -6705,7 +6724,7 @@
                       }
                     ],
                     "default": 3.0,
-                    "description": "Unitless brightness multiplier; point and spot lights fall off with the square of distance.",
+                    "description": "Unitless brightness multiplier; point and spot lights fall off with the square of distance.\nA rect light's is spread over its area, so from afar it lights what is in front of it as\na point light of the same intensity does, whatever its size.",
                     "title": "Intensity",
                     "x-lumen-constraints": {
                       "min": 0.0,
@@ -6717,7 +6736,7 @@
                   "light": {
                     "default": "directional",
                     "description": "Kind of light.",
-                    "enum": ["directional", "point", "spot", "ambient"],
+                    "enum": ["directional", "point", "spot", "ambient", "rect"],
                     "title": "Light",
                     "type": "string",
                     "x-lumen-enumOptions": [
@@ -6740,6 +6759,11 @@
                         "label": "Ambient",
                         "name": "ambient",
                         "value": 3
+                      },
+                      {
+                        "label": "Rect",
+                        "name": "rect",
+                        "value": 4
                       }
                     ],
                     "x-lumen-kind": "enum",
@@ -6773,7 +6797,7 @@
                       }
                     ],
                     "default": 0.0,
-                    "description": "Distance past which a point or spot light has no effect; 0 is unlimited.",
+                    "description": "Distance past which a point, spot or rect light has no effect; 0 is unlimited.",
                     "title": "Range",
                     "x-lumen-constraints": {
                       "min": 0.0,
@@ -6874,6 +6898,25 @@
                       "max": 1.0,
                       "min": 0.0,
                       "step": 0.05
+                    },
+                    "x-lumen-kind": "float",
+                    "x-lumen-readType": "number"
+                  },
+                  "width": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "$ref": "#/$defs/expression"
+                      }
+                    ],
+                    "default": 1.0,
+                    "description": "A rect light's width along its X, in world units, whatever the scale it is placed with.",
+                    "title": "Width",
+                    "x-lumen-constraints": {
+                      "min": 0.0,
+                      "step": 0.1
                     },
                     "x-lumen-kind": "float",
                     "x-lumen-readType": "number"

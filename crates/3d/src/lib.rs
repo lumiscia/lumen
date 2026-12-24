@@ -11,6 +11,7 @@ pub mod environment;
 mod extrude;
 mod lathe;
 mod light;
+mod ltc;
 mod mesh;
 pub mod model;
 mod scene;
@@ -27,6 +28,7 @@ pub use extrude::{ExtrudeLimit, ExtrudeLimits, Extruded, Extrusion, LimitExceede
 pub use glam;
 pub use lathe::{Lathe, LatheContour, LatheLimits, lathe};
 pub use light::{Light, LightKind, Lighting, Shadow};
+pub use ltc::{LTC_TABLE_SIZE, ltc_table};
 pub use mesh::{
     BoxFace, Mesh, MorphDelta, Primitive, SkinVertex, Vertex, VertexExtra, plane_scale,
 };

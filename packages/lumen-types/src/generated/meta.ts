@@ -1723,7 +1723,7 @@ export type LensDistortionDirection = LensDirection;
 export type LensDistortionEdge = EdgeMode;
 export type LensDistortionFit = LensFit;
 export type LensFit = "none" | "fill";
-export type Light3dKind = "directional" | "point" | "spot" | "ambient";
+export type Light3dKind = "directional" | "point" | "spot" | "ambient" | "rect";
 export type Light3dLight = Light3dKind;
 export type MaskMode = "alpha" | "luma" | "red" | "green" | "blue";
 export type Material3dAlphaMode = MaterialAlphaMode;
@@ -3068,18 +3068,26 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
     /**
      * Casts shadows from objects that block it onto those behind them. A scene draws shadows for
      * its first 8 lights that cast them, in the order its scene inputs are wired, and warns
-     * about the rest. A spot light's shadows reach 170° across at most.
+     * about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast
+     * from its centre over as much of what is in front of it as the camera sees, up to 170°
+     * across, as sharp as `shadow_softness` says rather than softer for a larger light.
      */
     readonly cast_shadows?: ExpressionValue<boolean>;
     /** Light colour. */
     readonly color?: ExpressionValue<Color>;
-    /** Unitless brightness multiplier; point and spot lights fall off with the square of distance. */
+    /** A rect light's height along its Y, in world units. */
+    readonly height?: ExpressionValue<number>;
+    /**
+     * Unitless brightness multiplier; point and spot lights fall off with the square of distance.
+     * A rect light's is spread over its area, so from afar it lights what is in front of it as
+     * a point light of the same intensity does, whatever its size.
+     */
     readonly intensity?: ExpressionValue<number>;
     /** Kind of light. */
     readonly light?: Light3dKind;
     /** Position in world units along X, Y and Z, in the parent's space. */
     readonly position?: ExpressionValue<Vec3>;
-    /** Distance past which a point or spot light has no effect; 0 is unlimited. */
+    /** Distance past which a point, spot or rect light has no effect; 0 is unlimited. */
     readonly range?: ExpressionValue<number>;
     /**
      * Rotation in degrees about X, Y and Z, applied as yaw about Y, then pitch about the turned
@@ -3103,6 +3111,8 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
     readonly spot_angle?: ExpressionValue<number>;
     /** Fraction of a spot light's cone, from its edge, that fades out. */
     readonly spot_softness?: ExpressionValue<number>;
+    /** A rect light's width along its X, in world units, whatever the scale it is placed with. */
+    readonly width?: ExpressionValue<number>;
   };
 }
 

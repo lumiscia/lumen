@@ -418,7 +418,7 @@ fn a_planes_source_keeps_its_place_within_the_canvas_when_it_draws_less_than_all
 
 #[test]
 fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
-    let nodes = |camera: Value| {
+    let nodes = |camera: Value, lamp: Value| {
         vec![
             json!(filled_shape(
                 10,
@@ -435,18 +435,28 @@ fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
                     "shape": "plane", "size": [6, 1, 6], "position": [0, -1, 0] } }),
                 6,
             ),
-            light(
-                5,
-                json!({ "light": "directional", "rotation": [-60, 0, 0], "cast_shadows": true }),
-            ),
+            light(5, lamp),
             json!({ "id": 7, "type": "camera_3d", "params": camera }),
             merge(2, &[1, 3, 4, 5, 7], json!({})),
         ]
     };
     let gpu = gpu();
-    // Through an open lens, the plane's colours are drawn apart from the light.
-    for camera in [json!({}), json!({ "f_stop": 2 })] {
-        let composition = Composition::from(render_3d(nodes(camera)).frames(2));
+    // Through an open lens, the plane's colours are drawn apart from the light. Lit outputs of a
+    // rect light's scene build the programs that shade it in their place.
+    let sun = json!({ "light": "directional", "rotation": [-60, 0, 0], "cast_shadows": true });
+    let rect = json!({ "light": "rect", "position": [0, 3, 2], "rotation": [-60, 0, 0],
+                       "intensity": 20, "cast_shadows": true });
+    let lens = json!({ "f_stop": 2 });
+    for (camera, lamp, output) in [
+        (json!({}), &sun, "color"),
+        (lens.clone(), &sun, "color"),
+        (json!({}), &rect, "color"),
+        (lens, &rect, "color"),
+        (json!({}), &rect, "light"),
+        (json!({}), &rect, "albedo"),
+    ] {
+        let scene = render_3d_with(json!({ "output": output }), nodes(camera, lamp.clone()));
+        let composition = Composition::from(scene.frames(2));
         let mut renderer = gpu.renderer();
         renderer.compile(&composition).expect("the scene compiles");
         let compiled = renderer.created_program_count();
@@ -456,7 +466,11 @@ fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
             render(&mut renderer, &composition, frame, &TestMedia::default());
         }
 
-        assert_eq!(renderer.created_program_count(), compiled);
+        assert_eq!(
+            renderer.created_program_count(),
+            compiled,
+            "{lamp}, {output}"
+        );
     }
 
     // A scene that shows its environment map behind it.

@@ -64,6 +64,10 @@ const SLOT_SHEEN_ROUGHNESS: u32 = 6u;
 const LIGHT_DIRECTIONAL: u32 = 0u;
 const LIGHT_POINT: u32 = 1u;
 const LIGHT_SPOT: u32 = 2u;
+// Rect lights follow the others in `lights`.
+const LIGHT_RECT: u32 = 3u;
+// On in the programs of scenes with rect lights, so that the others compile without their shading.
+override RECT_LIGHTS: bool = false;
 
 // Taps of the shadow map a shadow's edge is filtered from, each filtered between four texels.
 const SHADOW_TAPS: u32 = 32u;
@@ -73,6 +77,8 @@ const MAX_SHADOW_RADIUS: f32 = 16.0;
 const BRDF_TABLE_SIZE: u32 = 32u;
 // `MIN_SHEEN_ROUGHNESS` in `lumen_3d`.
 const MIN_SHEEN_ROUGHNESS: f32 = 0.07;
+// Cells of the LTC table along each axis; `LTC_TABLE_SIZE` in `lumen_3d`.
+const LTC_TABLE_SIZE: u32 = 32u;
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -93,6 +99,8 @@ struct Globals {
     exposure: f32,
     // Samples per output pixel along each axis.
     supersample: u32,
+    // Rect lights, which follow the `light_count` others in `lights`.
+    rect_lights: u32,
     // The camera's +X and +Y axes in world space, which normals are output in with `camera_back`.
     camera_right: vec3<f32>,
     // The distances along the camera's view that depth output maps to 0 and 1.
@@ -214,6 +222,9 @@ struct Light {
     shadow_softness: f32,
     // How far from the camera along its view a directional light's shadows reach.
     shadow_distance: f32,
+    // Half a rect light's width along its +X, and half its height along its +Y.
+    half_width: vec3<f32>,
+    half_height: vec3<f32>,
 }
 
 // One view a light casts shadows from, a tile of the shadow atlas.
@@ -294,6 +305,10 @@ struct Projector {
 @group(0) @binding(33) var sheen_roughness_map: texture_2d<f32>;
 @group(0) @binding(34) var sheen_color_sampler: sampler;
 @group(0) @binding(35) var sheen_roughness_sampler: sampler;
+// Linearly transformed cosines, two rows a cell as `lumen_3d::ltc_table` holds them: by
+// `sqrt(1 - n·v)` from 0 to 1 along each row of cells, and by roughness from 0 to 1 down the rows.
+// Bound for a rect light.
+@group(0) @binding(38) var<storage, read> ltc_table: array<vec4<f32>>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -1137,7 +1152,215 @@ fn shadow_light(world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, pixel: vec2<f32
         unshadowed += strength;
         shadowed += strength * shadow_visibility(light, world, face, pixel);
     }
+    for (var i = globals.light_count; RECT_LIGHTS && i < globals.light_count + globals.rect_lights; i += 1u) {
+        let light = lights[i];
+        let received = rect_received(light, world, n, face, false, pixel);
+        let strength = luminance(received.radiance) * PI * dot(received.form, n);
+        if (strength <= 0.0) {
+            continue;
+        }
+        unshadowed += strength;
+        shadowed += strength * shadow_visibility(light, world, face, pixel);
+    }
     return vec2<f32>(unshadowed, shadowed);
+}
+
+// The integral of the vector form factor over the arc from `a` to `b`, unit directions less than
+// half a turn apart. Summed over the edges of a polygon wound clockwise as the point sees it, and
+// over 2π, its component along a normal is the polygon's form factor.
+fn edge_form(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let across = cross(a, b);
+    let sine = length(across);
+    return across * (atan2(sine, dot(a, b)) / max(sine, 1e-7));
+}
+
+// `v` at unit length, or zero for zero.
+fn direction(v: vec3<f32>) -> vec3<f32> {
+    return v * inverseSqrt(max(dot(v, v), 1e-30));
+}
+
+// A flat convex polygon around the point, wound clockwise as the point sees it: a quad, clipped up
+// to twice.
+struct Polygon {
+    corners: array<vec3<f32>, 6>,
+    count: u32,
+}
+
+// The part of `polygon` in the half of the world `n` faces.
+fn above(polygon: Polygon, n: vec3<f32>) -> Polygon {
+    var part = Polygon();
+    for (var i = 0u; i < polygon.count; i += 1u) {
+        let a = polygon.corners[i];
+        let b = polygon.corners[(i + 1u) % polygon.count];
+        let height = vec2<f32>(dot(a, n), dot(b, n));
+        if (height.x > 0.0) {
+            part.corners[part.count] = a;
+            part.count += 1u;
+        }
+        if ((height.x > 0.0) != (height.y > 0.0)) {
+            part.corners[part.count] = mix(a, b, height.x / (height.x - height.y));
+            part.count += 1u;
+        }
+    }
+    return part;
+}
+
+// The vector form factor of `polygon`. Along a normal with all of it above its horizon it is the
+// form factor, the fraction of light from all around a diffuse surface facing that way that the
+// polygon sends, exactly; it is negative from the polygon's back.
+fn polygon_form(polygon: Polygon) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < polygon.count; i += 1u) {
+        let next = polygon.corners[(i + 1u) % polygon.count];
+        sum += edge_form(direction(polygon.corners[i]), direction(next));
+    }
+    return sum / (2.0 * PI);
+}
+
+// The corners of rect `light` around `world`, from its -X -Y corner towards its +X, which is
+// clockwise seen from in front of it.
+fn rect_corners(light: Light, world: vec3<f32>) -> Polygon {
+    let c = light.position - world;
+    let x = light.half_width;
+    let y = light.half_height;
+    let unused = vec3<f32>(0.0);
+    return Polygon(array<vec3<f32>, 6>(c - x - y, c + x - y, c + x + y, c - x + y, unused, unused), 4u);
+}
+
+// What a rect light sends to a surface: its radiance, after its range and, where the surface
+// receives them, its shadows, the part of it above the surface's horizon, and that part's vector
+// form factor.
+struct RectReceived {
+    radiance: vec3<f32>,
+    part: Polygon,
+    form: vec3<f32>,
+}
+
+// What rect `light` sends to `world` on a surface facing `n`, with shadows tested off `face`
+// where the surface `receives` them. It sends none behind it, or to a surface that sees none of
+// it.
+fn rect_received(light: Light, world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, receives: bool, pixel: vec2<f32>) -> RectReceived {
+    let none = RectReceived();
+    let to_light = light.position - world;
+    if (dot(to_light, light.direction) >= 0.0) {
+        return none;
+    }
+    let part = above(rect_corners(light, world), n);
+    let form = polygon_form(part);
+    if (dot(form, n) <= 0.0) {
+        return none;
+    }
+    var radiance = light.radiance;
+    if (light.range > 0.0) {
+        let ratio = length(to_light) / light.range;
+        let window = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+        radiance *= window * window;
+    }
+    if (receives) {
+        radiance *= shadow_visibility(light, world, face, pixel);
+    }
+    return RectReceived(radiance, part, form);
+}
+
+// A rect light as light from one direction that a diffuse surface gets as much of: from the
+// direction of its vector form factor.
+fn rect_incoming(received: RectReceived) -> Incoming {
+    return Incoming(unit(received.form), received.radiance * PI * length(received.form));
+}
+
+// World directions in the frame of a surface facing `n` seen from `v`, whose X is towards `v`.
+fn view_frame(n: vec3<f32>, v: vec3<f32>) -> mat3x3<f32> {
+    let across = v - n * dot(v, n);
+    let axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
+    let x = normalize(select(axis - n * dot(axis, n), across, dot(across, across) > 1e-10));
+    return transpose(mat3x3<f32>(x, cross(n, x), n));
+}
+
+// The linearly transformed cosine of the lobe of a surface of `roughness` viewed at `n_dot_v`:
+// what takes directions in `view_frame` to where the lobe is a clamped cosine, and how much light
+// the lobe reflects, of light from all around, from a surface reflecting `f0` at normal incidence.
+struct Ltc {
+    to_cosine: mat3x3<f32>,
+    reflectance: vec3<f32>,
+}
+
+// Row `row` of the LTC table's cells, interpolated at `x` cells along the rows and `y` down them.
+fn ltc_row(row: u32, x: f32, y: f32) -> vec4<f32> {
+    let x0 = u32(x);
+    let y0 = u32(y);
+    let x1 = min(x0 + 1u, LTC_TABLE_SIZE - 1u);
+    let y1 = min(y0 + 1u, LTC_TABLE_SIZE - 1u);
+    let top = mix(ltc_table[(y0 * LTC_TABLE_SIZE + x0) * 2u + row], ltc_table[(y0 * LTC_TABLE_SIZE + x1) * 2u + row], x - f32(x0));
+    let bottom = mix(ltc_table[(y1 * LTC_TABLE_SIZE + x0) * 2u + row], ltc_table[(y1 * LTC_TABLE_SIZE + x1) * 2u + row], x - f32(x0));
+    return mix(top, bottom, y - f32(y0));
+}
+
+// The `Ltc` of `f0`, `roughness` and `n_dot_v`, interpolated from the LTC table.
+fn ltc(f0: vec3<f32>, n_dot_v: f32, roughness: f32) -> Ltc {
+    let last = f32(LTC_TABLE_SIZE - 1u);
+    let x = sqrt(1.0 - clamp(n_dot_v, 0.0, 1.0)) * last;
+    let y = clamp(roughness, 0.0, 1.0) * last;
+    let m = ltc_row(0u, x, y);
+    let energy = ltc_row(1u, x, y);
+    let to_cosine = mat3x3<f32>(vec3<f32>(m.x, 0.0, m.y), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(m.z, 0.0, m.w));
+    return Ltc(to_cosine, f0 * energy.x + (vec3<f32>(1.0) - f0) * energy.y);
+}
+
+// The light the rect lights send towards `v` from `world`, on a surface facing `n` that reflects
+// `f0` at normal incidence and diffuses `diffuse_color`, with a sheen layer when `sheen` is set.
+// Diffuse light is the exact integral over the part of each light above the horizon, and the
+// highlight the integral of the lobe's linearly transformed cosine; the sheen and the diffuse
+// light's Fresnel take the direction of the light's vector form factor.
+fn rect_lights(
+    world: vec3<f32>,
+    pixel: vec2<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    face: vec3<f32>,
+    receives: bool,
+    roughness: f32,
+    f0: vec3<f32>,
+    diffuse_color: vec3<f32>,
+    sheen: bool,
+    sheen_layer: vec4<f32>,
+    sheen_view: f32,
+) -> vec3<f32> {
+    var color = vec3<f32>(0.0);
+    let end = globals.light_count + globals.rect_lights;
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let lobe_ltc = ltc(f0, n_dot_v, roughness);
+    let to_lobe = lobe_ltc.to_cosine * view_frame(n, v);
+    let sheen_color = sheen_layer.rgb;
+    let sheen_roughness = sheen_layer.a;
+    let sheen_strength = max(max(sheen_color.r, sheen_color.g), sheen_color.b);
+    for (var i = globals.light_count; i < end; i += 1u) {
+        let light = lights[i];
+        let received = rect_received(light, world, n, face, receives, pixel);
+        if (all(received.radiance == vec3<f32>(0.0))) {
+            continue;
+        }
+        var lobe = received.part;
+        for (var j = 0u; j < lobe.count; j += 1u) {
+            lobe.corners[j] = to_lobe * lobe.corners[j];
+        }
+        let highlight = max(polygon_form(above(lobe, vec3<f32>(0.0, 0.0, 1.0))).z, 0.0);
+        let incoming = rect_incoming(received);
+        let l = incoming.direction;
+        let n_dot_l = max(dot(n, l), 1e-4);
+        let h = normalize(l + v);
+        let irradiance = incoming.radiance * n_dot_l;
+        let fresnel = fresnel_schlick(f0, max(dot(v, h), 0.0));
+        var lit = (vec3<f32>(1.0) - fresnel) * diffuse_color / PI * irradiance
+            + lobe_ltc.reflectance * received.radiance * highlight;
+        if (sheen) {
+            let under = min(1.0 - sheen_strength * sheen_view, 1.0 - sheen_strength * sheen_albedo(n_dot_l, sheen_roughness));
+            let fibres = charlie_distribution(max(dot(n, h), 0.0), sheen_roughness * sheen_roughness)
+                * sheen_visibility(n_dot_v, n_dot_l, sheen_roughness);
+            lit = lit * under + sheen_color * fibres * irradiance;
+        }
+        color += lit;
+    }
+    return color;
 }
 
 @fragment
@@ -1556,6 +1779,9 @@ fn lit(
         }
         color += lit * radiance * n_dot_l;
     }
+    if (RECT_LIGHTS) {
+        color += rect_lights(world, pixel, n, v, face, receives, roughness, f0, diffuse_color, sheen, vec4<f32>(sheen_color, sheen_roughness), sheen_view);
+    }
 
     let reflected = reflect(-v, n);
     let blurred = normalize(mix(reflected, n, alpha * alpha));
@@ -1697,12 +1923,23 @@ fn fs_light(in: VsOut, @builtin(front_facing) front: bool) -> Shaded {
     let n = shading_normal(o, in.normal, view_direction(in.world), front, uvs, world_dx, world_dy);
     let face = lit_face(n, world_dx, world_dy);
     let receives = has(o.flags, FLAG_RECEIVE_SHADOWS);
+    let light = direct_light(in.world, n, face, receives, in.clip.xy);
+    return Shaded(vec4<f32>(lumen_linear_to_working(light), 1.0), in.clip.z);
+}
+
+// The light the lights bring to `world` on a surface facing `n`, after the shadows it `receives`,
+// tested off `face`, for the light output.
+fn direct_light(world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, receives: bool, pixel: vec2<f32>) -> vec3<f32> {
     var light = vec3<f32>(0.0);
     for (var i = 0u; i < globals.light_count; i += 1u) {
-        let incoming = received(lights[i], in.world, n, face, receives, in.clip.xy);
+        let incoming = received(lights[i], world, n, face, receives, pixel);
         light += incoming.radiance * max(dot(n, incoming.direction), 0.0);
     }
-    return Shaded(vec4<f32>(lumen_linear_to_working(light), 1.0), in.clip.z);
+    for (var i = globals.light_count; RECT_LIGHTS && i < globals.light_count + globals.rect_lights; i += 1u) {
+        let incoming = rect_incoming(rect_received(lights[i], world, n, face, receives, pixel));
+        light += incoming.radiance * max(dot(n, incoming.direction), 0.0);
+    }
+    return light;
 }
 
 // Albedo output where the surface is solid: its base colour with its raster, maps and vertex
