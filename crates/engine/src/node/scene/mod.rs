@@ -1091,6 +1091,17 @@ pub struct Render3dParams {
     /// centre of the lens, sharp.
     #[meta(min = 1, max = 64, enforced_min, step = 1)]
     pub dof_samples: i64,
+    /// How much corners, creases and the ground under objects darken where nearby surfaces keep out
+    /// the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as
+    /// they do. It is found from what the camera sees, so things out of view or behind others hide
+    /// none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light
+    /// reaches by itself and ignores it.
+    #[meta(min = 0, max = 1, step = 0.05)]
+    pub ambient_occlusion: f64,
+    /// How far away, in world units, a surface can be and still hide light with
+    /// `ambient_occlusion`.
+    #[meta(min = 0, step = 0.05)]
+    pub ambient_occlusion_radius: f64,
     /// Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other,
     /// light bounces between them, and rect lights cast shadows that soften with distance. It draws
     /// the same materials, lights, environment and lens, and antialiases and blurs with
@@ -1162,6 +1173,8 @@ impl Default for Render3dParams {
             height: 0,
             supersample: 2,
             dof_samples: 16,
+            ambient_occlusion: 0.0,
+            ambient_occlusion_radius: 0.5,
             path_tracing: false,
             path_samples: 64,
             path_bounces: 4,

@@ -125,6 +125,12 @@ struct Environment {
     map: u32,
     // The render's tone mapping, which the background is shown with beside a view's light.
     tone_mapping: u32,
+    // 1 when `ambient_occlusion` holds what the camera sees.
+    occlusion: u32,
+    // World space to the clip space it was drawn in, from the centre of a lens.
+    occlusion_view: mat4x4<f32>,
+    // That camera's +Z axis, and how far along it the camera is.
+    occlusion_back: vec4<f32>,
 }
 
 struct Object {
@@ -309,6 +315,9 @@ struct Projector {
 // `sqrt(1 - n·v)` from 0 to 1 along each row of cells, and by roughness from 0 to 1 down the rows.
 // Bound for a rect light.
 @group(0) @binding(38) var<storage, read> ltc_table: array<vec4<f32>>;
+// How much of the light from all around reaches what each output pixel shows, and its distance
+// along the view, as `occlusion.wgsl` writes them.
+@group(0) @binding(39) var ambient_occlusion: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -801,6 +810,34 @@ fn sheen_visibility(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 // How much of the light a white sheen of `roughness` reflects towards `n_dot_v`, at most 1.
 fn sheen_albedo(n_dot_v: f32, roughness: f32) -> f32 {
     return brdf_table(n_dot_v, roughness).z;
+}
+
+// How much of the light from all around what stands near `world` lets reach it, from the nearest
+// texels of `ambient_occlusion` on its surface, seen at `n_dot_v`. All of it where they show
+// something else, as they do through a blended surface.
+fn ambient_visibility(world: vec3<f32>, n_dot_v: f32) -> f32 {
+    if (environment.occlusion == 0u) {
+        return 1.0;
+    }
+    let clip = environment.occlusion_view * vec4<f32>(world, 1.0);
+    let away = environment.occlusion_back.w - dot(world, environment.occlusion_back.xyz);
+    let size = textureDimensions(ambient_occlusion);
+    let at = (clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5) * vec2<f32>(size) - 0.5;
+    let first = floor(at);
+    let part = at - first;
+    // Surfaces seen edge on are farther apart from pixel to pixel.
+    let near = away * 0.02 / max(n_dot_v, 0.05);
+    var sum = 0.0;
+    var weights = 0.0;
+    for (var i = 0; i < 4; i += 1) {
+        let corner = vec2<i32>(i & 1, i >> 1u);
+        let texel = textureLoad(ambient_occlusion, clamp(vec2<i32>(first) + corner, vec2<i32>(0), vec2<i32>(size) - 1), 0);
+        let share = select(vec2<f32>(1.0) - part, part, corner == vec2<i32>(1));
+        let weight = (share.x * share.y + 1e-3) * select(0.0, 1.0, texel.g > 0.0 && abs(texel.g - away) < near);
+        sum += texel.r * weight;
+        weights += weight;
+    }
+    return select(1.0, sum / weights, weights > 0.0);
 }
 
 // How much of the reflected light from all around an occlusion of `occlusion` leaves (Lagarde).
@@ -1747,6 +1784,7 @@ fn lit(
         let texel = textureSampleGrad(occlusion_map, occlusion_sampler, at.uv, at.dx, at.dy);
         occlusion = 1.0 + o.occlusion_strength * (texel.r - 1.0);
     }
+    occlusion *= ambient_visibility(world, n_dot_v);
     let alpha = roughness * roughness;
     let diffuse_color = base * (1.0 - metallic);
     let f0 = mix(vec3<f32>(0.04), base, metallic);

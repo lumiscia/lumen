@@ -1402,6 +1402,8 @@ Outputs beside `output`, which a connection's `from_port` names:
 
 Params:
 
+- **`ambient_occlusion`** (number, 0 to 1; default `0`) How much corners, creases and the ground under objects darken where nearby surfaces keep out the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as they do. It is found from what the camera sees, so things out of view or behind others hide none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light reaches by itself and ignores it.
+- **`ambient_occlusion_radius`** (number, at least 0; default `0.5`) How far away, in world units, a surface can be and still hide light with `ambient_occlusion`.
 - **`depth_far`** (number, at least 0; default `0`) Distance from the camera, in world units, that `depth` output maps to 1, and past which it stays 1. 0 uses the camera's `far`, which spreads the 0 to 1 range thin over a scene much nearer than it.
 - **`depth_near`** (number, at least 0; default `0`) Distance from the camera, in world units, that `depth` output maps to 0. 0 uses the camera's `near`.
 - **`dof_samples`** (integer, 1 to 64; default `16`) Views through the camera's lens averaged for its depth of field, each a draw of the scene at the supersampled size: more is a smoother blur. They are averaged as light and then tone mapped, so a highlight brighter than white blurs at its full brightness, while unlit rasters and the fog keep their colours. Does nothing while the camera's `f_stop` is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the centre of the lens, sharp.
