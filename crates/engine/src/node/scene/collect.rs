@@ -62,12 +62,23 @@ pub(crate) struct GpuMesh {
 }
 
 pub(crate) fn storage_buffer(rec: &mut Recorder, label: &str, contents: &[u8]) -> BufRef {
+    let usage = wgpu::BufferUsages::STORAGE;
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    let usage = if rec
+        .device()
+        .features()
+        .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    {
+        usage | wgpu::BufferUsages::BLAS_INPUT
+    } else {
+        usage
+    };
     let buffer = wgpu::util::DeviceExt::create_buffer_init(
         rec.device(),
         &wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage,
         },
     );
     rec.adopt_buffer(Arc::new(buffer))

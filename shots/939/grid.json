@@ -1,0 +1,81 @@
+{
+  "timeline": { "fps": 30, "duration_frames": 60 },
+  "render_settings": { "width": 1920, "height": 1080 },
+  "nodes": [
+    {
+      "id": 0,
+      "type": "material_3d",
+      "params": { "color": "#d7d2c6", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 1,
+      "type": "shape_3d",
+      "params": {
+        "shape": "plane",
+        "position": [0, 0, 0],
+        "size": [300, 1, 300],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 2,
+      "type": "material_3d",
+      "params": { "color": "#ffffff", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 3,
+      "type": "shape_3d",
+      "params": {
+        "shape": "box",
+        "position": [0, 0.5, 0],
+        "size": [0.72, 1, 0.72],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 4,
+      "type": "instance_3d",
+      "params": {
+        "count": 1000,
+        "position": "=vec3(instance % 40 - 19.5,0,floor(instance/40)-12)",
+        "scale": "=vec3(1,1.1+sin(instance*32.7)*0.8,1)",
+        "rotation": "=vec3(0,frame*2,0)",
+        "tint": "=rgb(110+65*cos(instance*12),155+45*sin(instance*8),176)"
+      }
+    },
+    {
+      "id": 5,
+      "type": "light_3d",
+      "params": {
+        "light": "directional",
+        "rotation": [-51, -40, 0],
+        "intensity": 3.1,
+        "position": [-2, 4, 2.4],
+        "cast_shadows": true,
+        "shadow_softness": 0.12,
+        "shadow_distance": 50
+      }
+    },
+    { "id": 6, "type": "light_3d", "params": { "light": "ambient", "intensity": 0.38 } },
+    {
+      "id": 7,
+      "type": "camera_3d",
+      "params": { "position": [7, 19, 23], "target": [0, 0, 0], "look_at": true, "fov": 48 }
+    },
+    { "id": 8, "type": "merge_3d", "params": {} },
+    { "id": 9, "type": "render_3d", "params": { "supersample": 1, "environment": 0.35 } },
+    { "id": 10, "type": "media_output", "params": {} }
+  ],
+  "connections": [
+    { "from_node": 0, "to_node": 1, "to_port": "material" },
+    { "from_node": 2, "to_node": 3, "to_port": "material" },
+    { "from_node": 3, "to_node": 4, "to_port": "scene" },
+    { "from_node": 1, "to_node": 8, "to_port": "objects" },
+    { "from_node": 4, "to_node": 8, "to_port": "objects" },
+    { "from_node": 5, "to_node": 8, "to_port": "objects" },
+    { "from_node": 6, "to_node": 8, "to_port": "objects" },
+    { "from_node": 7, "to_node": 8, "to_port": "objects" },
+    { "from_node": 8, "to_node": 9, "to_port": "scene" },
+    { "from_node": 9, "to_node": 10, "to_port": "source" }
+  ]
+}

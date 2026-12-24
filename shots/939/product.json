@@ -1,0 +1,120 @@
+{
+  "timeline": { "fps": 30, "duration_frames": 60 },
+  "render_settings": { "width": 1920, "height": 1080 },
+  "nodes": [
+    {
+      "id": 0,
+      "type": "material_3d",
+      "params": { "color": "#d7d2c6", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 1,
+      "type": "shape_3d",
+      "params": {
+        "shape": "plane",
+        "position": [0, 0, 0],
+        "size": [300, 1, 300],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 2,
+      "type": "material_3d",
+      "params": { "color": "#237773", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 3,
+      "type": "shape_3d",
+      "params": {
+        "shape": "cylinder",
+        "position": [-0.46, 0.79, 0],
+        "size": [0.94, 1.58, 0.94],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 4,
+      "type": "material_3d",
+      "params": { "color": "#e2b576", "roughness": 0.32, "metallic": 0.65 }
+    },
+    {
+      "id": 5,
+      "type": "shape_3d",
+      "params": {
+        "shape": "cylinder",
+        "position": [-0.46, 1.67, 0],
+        "size": [0.95, 0.18, 0.95],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 6,
+      "type": "material_3d",
+      "params": { "color": "#d86d3b", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 7,
+      "type": "shape_3d",
+      "params": {
+        "shape": "sphere",
+        "position": [0.27, 0.38, 0.49],
+        "size": [0.76, 0.76, 0.76],
+        "rotation": [0, 0, 0]
+      }
+    },
+    {
+      "id": 8,
+      "type": "material_3d",
+      "params": { "color": "#334263", "roughness": 0.32, "metallic": 0 }
+    },
+    {
+      "id": 9,
+      "type": "shape_3d",
+      "params": {
+        "shape": "box",
+        "position": [0.72, 0.46, -0.38],
+        "size": [0.89, 0.92, 0.94],
+        "rotation": "=vec3(0,-17+frame*2,0)"
+      }
+    },
+    {
+      "id": 10,
+      "type": "light_3d",
+      "params": {
+        "light": "directional",
+        "rotation": [-51, -40, 0],
+        "intensity": 3.1,
+        "position": [-2, 4, 2.4],
+        "cast_shadows": true,
+        "shadow_softness": 0.16,
+        "shadow_distance": 50
+      }
+    },
+    { "id": 11, "type": "light_3d", "params": { "light": "ambient", "intensity": 0.38 } },
+    {
+      "id": 12,
+      "type": "camera_3d",
+      "params": { "position": [2.1, 2.25, 4.1], "target": [0, 0.77, 0], "look_at": true, "fov": 31 }
+    },
+    { "id": 13, "type": "merge_3d", "params": {} },
+    { "id": 14, "type": "render_3d", "params": { "supersample": 1, "environment": 0.35 } },
+    { "id": 15, "type": "media_output", "params": {} }
+  ],
+  "connections": [
+    { "from_node": 0, "to_node": 1, "to_port": "material" },
+    { "from_node": 2, "to_node": 3, "to_port": "material" },
+    { "from_node": 4, "to_node": 5, "to_port": "material" },
+    { "from_node": 6, "to_node": 7, "to_port": "material" },
+    { "from_node": 8, "to_node": 9, "to_port": "material" },
+    { "from_node": 1, "to_node": 13, "to_port": "objects" },
+    { "from_node": 3, "to_node": 13, "to_port": "objects" },
+    { "from_node": 5, "to_node": 13, "to_port": "objects" },
+    { "from_node": 7, "to_node": 13, "to_port": "objects" },
+    { "from_node": 9, "to_node": 13, "to_port": "objects" },
+    { "from_node": 10, "to_node": 13, "to_port": "objects" },
+    { "from_node": 11, "to_node": 13, "to_port": "objects" },
+    { "from_node": 12, "to_node": 13, "to_port": "objects" },
+    { "from_node": 13, "to_node": 14, "to_port": "scene" },
+    { "from_node": 14, "to_node": 15, "to_port": "source" }
+  ]
+}

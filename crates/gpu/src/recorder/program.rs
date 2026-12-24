@@ -23,6 +23,8 @@ pub enum LayoutKind {
     Sampler,
     /// A sampler that compares depth, made with a `compare` function.
     ComparisonSampler,
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    Tlas,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -933,6 +935,10 @@ impl Recorder {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
                         min_binding_size: None,
+                    },
+                    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+                    LayoutKind::Tlas => wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
                     },
                     LayoutKind::Storage => wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },

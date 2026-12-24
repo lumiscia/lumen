@@ -14,6 +14,7 @@ name = "lumen_engine"
 path = "src/lib.rs"
 
 [features]
+ray-query = ["lumen-gpu/ray-query"]
 pipeline-cache = ["lumen-gpu/pipeline-cache"]
 ffmpeg = ["dep:lumen-ffmpeg"]
 image = ["dep:image", "dep:tiff", "dep:moxcms"]
@@ -102,3 +103,7 @@ js-sys = "0.3"
 [[example]]
 name = "pipeline_cache"
 required-features = ["pipeline-cache"]
+
+[[example]]
+name = "ray_bench"
+required-features = ["render", "ray-query"]

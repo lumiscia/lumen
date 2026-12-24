@@ -303,10 +303,20 @@ impl Renderer {
             driver_info = %adapter_info.driver_info,
             "selected wgpu adapter"
         );
+        let required_features = settings.required_features(&adapter);
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        let required_features = required_features
+            | (adapter.features()
+                & (wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS));
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
-                required_features: settings.required_features(&adapter),
+                required_features,
+                #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+                // SAFETY: this opt-in build accepts wgpu's experimental ray query risks.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
                 ..Default::default()
             })
             .await

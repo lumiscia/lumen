@@ -24,6 +24,9 @@ use crate::node::OutputPort;
 use crate::node::{Deferred, DelegateEvalContext, DelegateEvaluable, required_input};
 use std::borrow::Cow;
 
+#[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+mod rays;
+
 pub(crate) const SHADER: &str = wgsl!(angle, color, "scene.wgsl");
 const RESOLVE_SHADER: &str = wgsl!(color, "resolve.wgsl");
 const DEPTH_SHADER: &str = wgsl!("depth.wgsl");
@@ -1306,6 +1309,15 @@ impl Render3d {
 }
 
 impl RecordNode for Render3d {
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    fn staticness(&self, reads_frame: bool) -> crate::gpu::frame_graph::Staticness {
+        if std::env::var_os("LUMEN_RAY_ANIMATE").is_some() {
+            crate::gpu::frame_graph::Staticness::Never
+        } else {
+            crate::gpu::frame_graph::held(reads_frame)
+        }
+    }
+
     /// Builds the programs scenes draw with, and the background's if the scene may show one, but
     /// for those drawing shadow maps and catchers, which the lights and surfaces asking for them
     /// build. Masked surfaces and those with a sheen build their programs when first drawn.
@@ -1557,6 +1569,14 @@ impl Render3d {
         // Objects without a raster or a map still bind a texture and sampler in its place, which
         // their shader doesn't read, as meshes without skins bind their vertices.
         let unread = cx.transparent(size).tex;
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        let rays = if projectors.is_empty() {
+            rays::prepare(cx, &collected)
+        } else {
+            None
+        };
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        let atlas = atlas.filter(|_| rays.is_none());
         let Shadows {
             views: shadow_views,
             map: shadow_map,
@@ -1608,6 +1628,12 @@ impl Render3d {
             } else {
                 lit
             };
+            #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+            let shader = if rays.is_some() {
+                &rays::program(shader)
+            } else {
+                shader
+            };
             let program = cx.render_program(shader, target, variant)?;
             let maps = &run.key.maps;
             let maps = [
@@ -1648,6 +1674,10 @@ impl Render3d {
                 unread,
                 raster_sampler,
             ));
+            #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+            if let Some(rays) = rays {
+                bindings.extend(rays);
+            }
             // The first five maps bind their textures from 10 and samplers from 15, and the
             // sheen's from 32 and 34.
             for (slot, map) in (0..).zip(maps) {

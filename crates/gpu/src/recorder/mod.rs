@@ -14,6 +14,8 @@
 mod arena;
 mod pool;
 mod program;
+#[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+mod rays;
 mod submit;
 
 use std::{hash::Hash, sync::Arc};
@@ -91,7 +93,8 @@ const SWEEP_FRAMES: u64 = 60;
 /// Programs built from runtime shader source that stay cached.
 const MAX_DYNAMIC_PROGRAMS: usize = 64;
 /// Most bindings a pass can have.
-pub const MAX_PASS_BINDINGS: usize = 36;
+pub const MAX_PASS_BINDINGS: usize =
+    36 + cfg!(all(feature = "ray-query", not(target_arch = "wasm32"))) as usize;
 const BUMP_ALIGNMENT: u32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,19 +136,34 @@ pub struct BufRef(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Res {
     Tex(TexRef),
-    Uniform { offset: u32, size: u32 },
-    Storage { offset: u32, size: u32 },
+    Uniform {
+        offset: u32,
+        size: u32,
+    },
+    Storage {
+        offset: u32,
+        size: u32,
+    },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    Tlas(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum KeyRes {
     Tex(TexRef),
-    Uniform { size: u32 },
-    Storage { offset: u32, size: u32 },
+    Uniform {
+        size: u32,
+    },
+    Storage {
+        offset: u32,
+        size: u32,
+    },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    Tlas(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +213,8 @@ impl PassBindings {
                     Res::Storage { offset, size } => KeyRes::Storage { offset, size },
                     Res::Sampler(sampler) => KeyRes::Sampler(sampler),
                     Res::Buffer(buffer) => KeyRes::Buffer(buffer),
+                    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+                    Res::Tlas(index) => KeyRes::Tlas(index),
                 },
             );
         }
@@ -306,6 +326,8 @@ pub struct RecorderStats {
 }
 
 pub struct Recorder {
+    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+    rays: rays::Structures,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pipeline_cache: Option<wgpu::PipelineCache>,
     device: wgpu::Device,
@@ -374,6 +396,8 @@ impl Recorder {
             queue,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
+            #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+            rays: Default::default(),
             frame: 0,
             entries: Vec::new(),
             free_slots: Vec::new(),
@@ -457,6 +481,11 @@ impl Recorder {
         self.abort_program_batch();
         self.frame += 1;
         self.passes.clear();
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        if !self.rays.scenes.is_empty() {
+            self.rays.scenes.clear();
+            self.purge_groups(|res| matches!(res, KeyRes::Tlas(_)));
+        }
         self.frame_textures.clear();
         self.largest_texture = Size::new(0, 0);
         self.uniforms.cpu.clear();
@@ -617,6 +646,10 @@ impl Recorder {
 
     /// Lets go of an adopted buffer and the bind groups holding it.
     pub fn forget_buffer(&mut self, buffer: BufRef) {
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        self.rays
+            .meshes
+            .retain(|&(v, i, _, _), _| v != buffer && i != buffer);
         self.buffers[buffer.0 as usize] = None;
         self.purge_groups(|res| matches!(res, KeyRes::Buffer(held) if *held == buffer));
     }

@@ -25,6 +25,8 @@ impl Recorder {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lumen frame graph"),
             });
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        let timestamps = self.build_structures(&mut encoder);
         let mut compute: Option<wgpu::ComputePass<'static>> = None;
         let mut open: Option<OpenRender> = None;
         let mut offsets = Vec::with_capacity(4);
@@ -209,6 +211,10 @@ impl Recorder {
         }
         drop(compute);
         drop(open);
+        #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+        if let Some(times) = timestamps {
+            self.report_times(&mut encoder, times);
+        }
         let submission = self.queue.submit([encoder.finish()]);
         self.stats.passes += self.passes.len() as u64;
         scope.finish()?;
@@ -296,6 +302,8 @@ impl Recorder {
                     Res::Sampler(sampler) => {
                         wgpu::BindingResource::Sampler(&self.samplers[sampler.0 as usize].1)
                     }
+                    #[cfg(all(feature = "ray-query", not(target_arch = "wasm32")))]
+                    Res::Tlas(index) => self.rays.scenes[index].as_binding(),
                     Res::Buffer(buffer) => self.buffers[buffer.0 as usize]
                         .as_ref()
                         .expect("adopted buffer")
