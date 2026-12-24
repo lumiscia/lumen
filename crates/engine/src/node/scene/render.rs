@@ -30,6 +30,8 @@ const DEPTH_SHADER: &str = wgsl!("depth.wgsl");
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What the views through the lens are summed in, so that adding many loses no precision.
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// What the one channel of how bright the views' light is spread is summed in.
+const BRIGHT_SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The most views `render_3d` draws through a lens.
 const MAX_DOF_SAMPLES: u32 = 64;
 /// `TONE_LIGHT` in `tone.wgsl`: the tone mapping views through a lens are drawn with, which keeps
@@ -168,7 +170,8 @@ const LENS_LAST_LAYOUT: &[LayoutEntry] = &[
 ];
 /// What adding a view through the lens to the sums of its colour binds: its light, the params, the
 /// sum of the light before it and the sum written, its displayed colour and the target holding
-/// how much that covers, and the same two sums of the displayed colour.
+/// how much that covers, and the same two sums of the displayed colour and of how bright the
+/// light is spread.
 const LENS_COLOR_ADD_LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::compute(0, LayoutKind::Texture),
     LayoutEntry::compute(1, LayoutKind::Uniform),
@@ -178,6 +181,8 @@ const LENS_COLOR_ADD_LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::compute(7, LayoutKind::Texture),
     LayoutEntry::compute(8, LayoutKind::UnfilterableTexture),
     LayoutEntry::compute(9, LayoutKind::StorageTexture(SUM_FORMAT)),
+    LayoutEntry::compute(10, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(11, LayoutKind::StorageTexture(BRIGHT_SUM_FORMAT)),
 ];
 /// What adding the last view's colour binds: the add's bindings, but for the output in place of
 /// the sums written.
@@ -192,6 +197,7 @@ const LENS_COLOR_LAST_LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::compute(6, LayoutKind::Texture),
     LayoutEntry::compute(7, LayoutKind::Texture),
     LayoutEntry::compute(8, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(10, LayoutKind::UnfilterableTexture),
 ];
 /// What drawing the environment behind the scene binds.
 const BACKGROUND_LAYOUT: &[LayoutEntry] = &[
@@ -279,6 +285,11 @@ const SCENE_3D_BACKGROUND: RenderProgram = RenderProgram {
     vertex: "vs_background",
     fragment: "fs_background",
     layout: BACKGROUND_LAYOUT,
+};
+const SCENE_3D_BACKGROUND_SPLIT: RenderProgram = RenderProgram {
+    label: "scene-3d-background-split",
+    fragment: "fs_background_split",
+    ..SCENE_3D_BACKGROUND
 };
 const SCENE_3D_DEPTH: RenderProgram = RenderProgram {
     label: "scene-3d-depth",
@@ -423,7 +434,8 @@ pub(crate) struct GpuEnvironment {
     pub(crate) roughest: f32,
     pub(crate) background_blur: f32,
     pub(crate) map: u32,
-    _pad: [u32; 3],
+    pub(crate) tone_mapping: u32,
+    _pad: [u32; 2],
 }
 
 /// Keep in sync with `Light` in `scene.wgsl`.
@@ -676,6 +688,14 @@ fn background_spec() -> RenderTargetSpec {
             alpha: under,
         },
     )
+}
+
+/// The background under a split view's three targets, whose alphas match.
+fn split_background_spec() -> RenderTargetSpec {
+    RenderTargetSpec {
+        extra_targets: 2,
+        ..background_spec()
+    }
 }
 
 /// The program drawing `output`, unless it is drawn lit, as colour and mattes are.
@@ -1091,6 +1111,7 @@ pub(crate) fn lens_programs(
             };
             programs.render(split, target, variant)?;
         }
+        programs.render(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?;
     }
     Ok(())
 }
@@ -1389,13 +1410,21 @@ impl RecordNode for Render3d {
             if std::mem::replace(&mut lit, true) {
                 continue;
             }
-            let (shader, _, extra_targets) = lit_programs(mattes, false, false);
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                programs.render(shader, target, 0)?;
+            // Colour read with mattes may draw through a lens, which the camera builds the
+            // programs of but for those with mattes.
+            let splits: &[bool] = match color && mattes > 0 {
+                true => &[false, true],
+                false => &[false],
+            };
+            for &split in splits {
+                let (shader, _, extra_targets) = lit_programs(mattes, split, false);
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    programs.render(shader, target, 0)?;
+                }
             }
             crate::gpu::mips::programs(programs)?;
             // Mattes read alone resolve no colour and draw no background.
@@ -1728,7 +1757,7 @@ impl Render3d {
         let background = environment.as_ref().filter(|_| background);
         if lens.is_empty() {
             if let Some(loaded) = background {
-                background_pass(cx, loaded, globals, &environment_bindings, color, &draws)?;
+                background_pass(cx, loaded, globals, &environment_bindings, &[color], &draws)?;
             }
             let color = match want_color {
                 true => resolve(cx, color, supersample, size)?,
@@ -1743,6 +1772,17 @@ impl Render3d {
             return Ok((color, matte));
         }
 
+        // A shadow catcher darkens the background as it is shown, so a split view draws it beside
+        // the light rather than as light.
+        let catcher = split
+            && scene
+                .objects
+                .iter()
+                .any(|object| object.surface.shadow_catcher);
+        let background_targets = match catcher {
+            true => &targets[..3],
+            false => &targets[..1],
+        };
         // Each view through the lens is drawn into the same targets and added to the sums.
         let drawn_mattes = !draws.runs.is_empty() && mattes > 0;
         let sums = LensSums::new(cx, size, want_color, drawn_mattes);
@@ -1769,7 +1809,14 @@ impl Render3d {
                     uniform: environment_uniform,
                     ..environment_bindings
                 };
-                background_pass(cx, loaded, globals, &environment, color, &draws)?;
+                background_pass(
+                    cx,
+                    loaded,
+                    globals,
+                    &environment,
+                    background_targets,
+                    &draws,
+                )?;
             }
             let view = LensView {
                 targets: &targets,
@@ -1852,11 +1899,11 @@ fn lens_samples(camera: &Camera, samples: u32) -> Vec<lumen_3d::glam::Vec2> {
 }
 
 /// The sums of the views through the lens drawn so far, averaged down to the output: the colour's,
-/// as the light and the displayed colour, and the mattes', each when it is wanted. Each pair takes
-/// turns holding the sum read and the sum written.
+/// as the light, the displayed colour and how bright the light is spread, and the mattes', each
+/// when it is wanted. Each pair takes turns holding the sum read and the sum written.
 struct LensSums {
     size: Size,
-    color: Option<[[TexRef; 2]; 2]>,
+    color: Option<[[TexRef; 2]; 3]>,
     mattes: Option<[TexRef; 2]>,
 }
 
@@ -1872,17 +1919,17 @@ struct LensView<'a> {
 
 impl LensSums {
     fn new(cx: &mut FrameCx<'_>, size: Size, color: bool, mattes: bool) -> Self {
-        let mut pair = || {
+        let mut pair = |format| {
             [(); 2].map(|_| {
                 cx.rec.acquire(
                     size,
-                    SUM_FORMAT,
-                    lumen_gpu::TextureDesc::storage(size, SUM_FORMAT).usage,
+                    format,
+                    lumen_gpu::TextureDesc::storage(size, format).usage,
                 )
             })
         };
-        let color = color.then(|| [pair(), pair()]);
-        let mattes = mattes.then(pair);
+        let color = color.then(|| [pair(SUM_FORMAT), pair(SUM_FORMAT), pair(BRIGHT_SUM_FORMAT)]);
+        let mattes = mattes.then(|| pair(SUM_FORMAT));
         Self {
             size,
             color,
@@ -1925,11 +1972,11 @@ impl LensSums {
             size: self.size,
         };
         let color = match self.color {
-            Some([light_sums, shown_sums]) => summed.add(
+            Some([light_sums, shown_sums, bright_sums]) => summed.add(
                 cx,
                 &LENS_COLOR,
                 &[(0, light), (6, shown), (7, cover)],
-                &[(4, light_sums), (8, shown_sums)],
+                &[(4, light_sums), (8, shown_sums), (10, bright_sums)],
             )?,
             None => None,
         };
@@ -2148,13 +2195,14 @@ fn bind_environment(
     }
 }
 
-/// Draws `loaded`'s background behind what the main pass drew into `color`.
+/// Draws `loaded`'s background behind what the main pass drew into `targets`: the colour, or a
+/// split view's light, displayed colour and the target holding how much that covers.
 fn background_pass(
     cx: &mut FrameCx<'_>,
     loaded: &super::environment::LoadedEnvironment,
     globals: Res,
     environment: &EnvironmentBindings,
-    color: TexRef,
+    targets: &[TexRef],
     draws: &Draws<GpuMesh, TexRef>,
 ) -> crate::Result<()> {
     let EnvironmentBindings {
@@ -2162,7 +2210,10 @@ fn background_pass(
         sampler: environment_sampler,
         ..
     } = *environment;
-    let program = cx.render_program(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
+    let program = match targets.len() {
+        1 => cx.render_program(&SCENE_3D_BACKGROUND, background_spec(), 0)?,
+        _ => cx.render_program(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?,
+    };
     let bindings = [
         (0, globals),
         (23, environment_uniform),
@@ -2178,7 +2229,7 @@ fn background_pass(
     } else {
         TargetLoad::Load
     };
-    cx.rec.draw(program, &bindings, color, load, 3, 1, None);
+    cx.rec.draw_targets(program, &bindings, targets, load, 3, 1);
     Ok(())
 }
 
@@ -2623,7 +2674,8 @@ fn gpu_environment(
         roughest: loaded.map_or(0.0, |loaded| loaded.levels.saturating_sub(1) as f32),
         background_blur: params.environment_background_blur.clamp(0.0, 1.0) as f32,
         map: u32::from(loaded.is_some()),
-        _pad: [0; 3],
+        tone_mapping: params.tone_mapping as u32,
+        _pad: [0; 2],
     }
 }
 

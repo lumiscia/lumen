@@ -543,8 +543,21 @@ impl Recorder {
         );
     }
 
-    /// `draw_with_depth` into `targets`, the first and then those a program made with as many
+    /// `draw` into `targets`, the first and then those a program made with as many
     /// `RenderTargetSpec::extra_targets` writes, all of one size and loaded by `load`.
+    pub fn draw_targets(
+        &mut self,
+        program: ProgramRef,
+        bindings: &[(u32, Res)],
+        targets: &[TexRef],
+        load: TargetLoad,
+        vertices: u32,
+        instances: u32,
+    ) {
+        self.push_targets(program, bindings, targets, load, None, vertices, instances);
+    }
+
+    /// `draw_with_depth` into `targets`, as `draw_targets` draws into them.
     #[allow(clippy::too_many_arguments, reason = "a draw's flat inputs")]
     pub fn draw_targets_with_depth(
         &mut self,
@@ -554,6 +567,28 @@ impl Recorder {
         load: TargetLoad,
         depth: TexRef,
         depth_load: TargetLoad,
+        vertices: u32,
+        instances: u32,
+    ) {
+        self.push_targets(
+            program,
+            bindings,
+            targets,
+            load,
+            Some((depth, depth_load)),
+            vertices,
+            instances,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "a draw's flat inputs")]
+    fn push_targets(
+        &mut self,
+        program: ProgramRef,
+        bindings: &[(u32, Res)],
+        targets: &[TexRef],
+        load: TargetLoad,
+        depth: Option<(TexRef, TargetLoad)>,
         vertices: u32,
         instances: u32,
     ) {
@@ -573,7 +608,7 @@ impl Recorder {
             target: Some(target),
             extra,
             load,
-            depth: Some((depth, depth_load)),
+            depth,
             vertices,
             instances,
             viewport: None,

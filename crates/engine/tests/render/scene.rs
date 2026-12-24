@@ -1109,7 +1109,8 @@ fn a_closed_lens_or_one_sample_draws_a_pinhole_and_an_open_lens_blurs_what_is_ou
 #[test]
 fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rasters_colours() {
     // A light 20 times brighter than white, 4 pixels across and out of focus, in front of an unlit
-    // plane showing a gradient, in focus and filling the view.
+    // plane showing a gradient, in focus and filling the view. The plane is half opaque and glows,
+    // so that much of it is brighter than its alpha covers.
     let scene = |camera: Value| {
         render_3d_with(
             json!({ "tone_mapping": "aces" }),
@@ -1121,7 +1122,8 @@ fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rast
                     11,
                 ),
                 plate(10),
-                plane(2, 10, json!({ "width": 0.875 })),
+                material(12, json!({ "unlit": true, "emissive": 1, "opacity": 0.5 })),
+                with_material(plane(2, 10, json!({ "width": 0.875 })), 12),
                 json!({ "id": 3, "type": "camera_3d", "params": {
                     "fov": 10, "position": [0, 0, 5], "focus_distance": 5, "f_stop": camera } }),
                 merge(4, &[1, 2, 3], json!({})),

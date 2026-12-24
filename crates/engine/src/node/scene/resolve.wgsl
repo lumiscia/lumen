@@ -41,6 +41,9 @@ struct Params {
 // The sums of the views' displayed colour, read and written.
 @group(0) @binding(8) var shown_sum_tex: texture_2d<f32>;
 @group(0) @binding(9) var shown_next_tex: texture_storage_2d<rgba32float, write>;
+// The sums of how bright the views' light is spread, read and written.
+@group(0) @binding(10) var bright_sum_tex: texture_2d<f32>;
+@group(0) @binding(11) var bright_next_tex: texture_storage_2d<r32float, write>;
 
 fn color_at(id: vec2<u32>) -> vec4<f32> {
     let ss = max(params.supersample, 1u);
@@ -75,6 +78,8 @@ fn spread(light: vec3<f32>, cover: f32) -> vec3<f32> {
 struct Lensed {
     light: vec4<f32>,
     shown: vec4<f32>,
+    // The brightest channel of the view's light spread on its own.
+    bright: f32,
 }
 
 fn lensed_at(id: vec2<u32>) -> Lensed {
@@ -98,7 +103,12 @@ fn lensed_at(id: vec2<u32>) -> Lensed {
     let samples = f32(ss * ss);
     light /= samples;
     shown /= samples;
-    return Lensed(light, vec4<f32>(shown.rgb - spread(light.rgb, light.a), shown.a));
+    let glow = spread(light.rgb, light.a);
+    return Lensed(light, vec4<f32>(shown.rgb - glow, shown.a), brightest(glow));
+}
+
+fn brightest(color: vec3<f32>) -> f32 {
+    return max(color.r, max(color.g, color.b));
 }
 
 fn matte_at(id: vec2<u32>) -> vec4<f32> {
@@ -166,6 +176,13 @@ fn summed_shown(id: vec2<u32>, value: vec4<f32>) -> vec4<f32> {
     return value + textureLoad(shown_sum_tex, vec2<i32>(id), 0);
 }
 
+fn summed_bright(id: vec2<u32>, value: f32) -> f32 {
+    if (params.first != 0u) {
+        return value;
+    }
+    return value + textureLoad(bright_sum_tex, vec2<i32>(id), 0).r;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_color_add(@builtin(global_invocation_id) id: vec3<u32>) {
     if (outside(id.xy, textureDimensions(next_tex))) {
@@ -174,10 +191,13 @@ fn cs_color_add(@builtin(global_invocation_id) id: vec3<u32>) {
     let view = lensed_at(id.xy);
     textureStore(next_tex, vec2<i32>(id.xy), summed(id.xy, view.light));
     textureStore(shown_next_tex, vec2<i32>(id.xy), summed_shown(id.xy, view.shown));
+    textureStore(bright_next_tex, vec2<i32>(id.xy), vec4<f32>(summed_bright(id.xy, view.bright)));
 }
 
-// The mean light of the views, tone mapped, plus the colour they show as it is. Light that glows
-// past what covers the pixel covers as much of it as it is bright.
+// The mean light of the views, tone mapped, plus the colour they show as it is. The light the lens
+// spreads beyond what each view spreads on its own covers as much more of the pixel as it is
+// bright, so that a highlight blurred over a transparent background glows, and a view in focus
+// keeps the alpha of a pinhole's.
 @compute @workgroup_size(8, 8, 1)
 fn cs_color_last(@builtin(global_invocation_id) id: vec3<u32>) {
     if (outside(id.xy, textureDimensions(output_tex))) {
@@ -186,8 +206,10 @@ fn cs_color_last(@builtin(global_invocation_id) id: vec3<u32>) {
     let view = lensed_at(id.xy);
     let light = summed(id.xy, view.light) * params.weight;
     let shown = summed_shown(id.xy, view.shown) * params.weight;
-    let color = min(spread(light.rgb, light.a) + shown.rgb, vec3<f32>(1.0));
-    store_color(id.xy, vec4<f32>(color, max(shown.a, max(color.r, max(color.g, color.b)))));
+    let bright = summed_bright(id.xy, view.bright) * params.weight;
+    let glow = spread(light.rgb, light.a);
+    let color = min(glow + shown.rgb, vec3<f32>(1.0));
+    store_color(id.xy, vec4<f32>(color, shown.a + max(brightest(glow) - bright, 0.0)));
 }
 
 @compute @workgroup_size(8, 8, 1)

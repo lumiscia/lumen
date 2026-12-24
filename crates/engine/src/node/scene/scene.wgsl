@@ -113,6 +113,8 @@ struct Environment {
     background_blur: f32,
     // 1 when a map lights the scene in place of the studio.
     map: u32,
+    // The render's tone mapping, which the background is shown with beside a view's light.
+    tone_mapping: u32,
 }
 
 struct Object {
@@ -767,6 +769,25 @@ fn vs_background(@builtin(vertex_index) index: u32) -> BackgroundOut {
 // from the sharp map into its reflection levels.
 @fragment
 fn fs_background(in: BackgroundOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(display(background(in)), 1.0);
+}
+
+struct BackgroundSplit {
+    @location(0) light: vec4<f32>,
+    @location(1) shown: vec4<f32>,
+    @location(2) fourth: vec4<f32>,
+}
+
+// The background of a view through a lens that draws displayed colour beside its light, shown as
+// it is, so that a shadow catcher over it darkens what is shown.
+@fragment
+fn fs_background_split(in: BackgroundOut) -> BackgroundSplit {
+    let shown = tone_map(exposed(background(in)), environment.tone_mapping);
+    return BackgroundSplit(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(shown, 1.0), vec4<f32>(0.0, 1.0, 0.0, 1.0));
+}
+
+// The environment's light behind the pixel.
+fn background(in: BackgroundOut) -> vec3<f32> {
     let near = environment.clip_to_world * vec4<f32>(in.ndc, 0.0, 1.0);
     let far = environment.clip_to_world * vec4<f32>(in.ndc, 1.0, 1.0);
     let uv = map_uv(far.xyz / far.w - near.xyz / near.w);
@@ -776,7 +797,7 @@ fn fs_background(in: BackgroundOut) -> @location(0) vec4<f32> {
         let sharp = textureSampleLevel(environment_background, environment_sampler, uv, 0.0).rgb;
         radiance = mix(sharp, radiance, level);
     }
-    return vec4<f32>(display(radiance * globals.environment), 1.0);
+    return radiance * globals.environment;
 }
 
 // `v` at unit length, scaled first so that its squared length neither overflows nor underflows.

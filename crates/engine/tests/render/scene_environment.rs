@@ -26,6 +26,16 @@ fn srgb8(value: f32) -> u8 {
     (encoded * 255.0).round() as u8
 }
 
+/// An 8-bit sRGB channel as linear light.
+fn linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Pixels within `radius` pixels of the centre.
 fn disc(radius: f32) -> impl Iterator<Item = (u32, u32)> {
     every_pixel().filter(move |&(x, y)| {
@@ -298,6 +308,8 @@ fn a_shadow_catcher_darkens_the_background_by_the_light_its_shadow_takes_away() 
     let around = std::f32::consts::PI * 0.5;
     let shadow = 1.0 - around / (around + 1.0);
     let shaded = srgb8(0.5 * (1.0 - shadow));
+    let mut strong = objects.clone();
+    strong[3]["params"]["intensity"] = json!(1600);
     check(vec![
         Case::new(
             "darkened in the shadow, and the background elsewhere",
@@ -324,6 +336,30 @@ fn a_shadow_catcher_darkens_the_background_by_the_light_its_shadow_takes_away() 
         .media(media)
         .tolerance(3),
     ]);
+
+    // Through an open lens, the shadow of a strong light on a background far brighter than white
+    // blurs as it is shown: the frame holds as much light as through a pinhole.
+    let bright = TestMedia::default()
+        .environment("bright.hdr", environment_file(64, 32, |_| Vec3::splat(8.0)));
+    let through = |f_stop: f64| {
+        let render = lit_by(
+            "bright.hdr",
+            json!({ "environment": 1, "environment_background": true, "dof_samples": 32 }),
+        );
+        let mut nodes = view.nodes(strong.clone(), render);
+        nodes[2] = json!({ "id": 51, "type": "camera_3d", "params": {
+            "position": [0, 4, 0], "rotation": [-90, 0, 0], "near": 3.2, "fov": 50,
+            "focus_distance": 2.5, "f_stop": f_stop } });
+        let frame = frame_of(declaring(json!(nodes)), &bright);
+        every_pixel()
+            .map(|(x, y)| linear(frame.pixel(x, y)[0]))
+            .sum::<f32>()
+    };
+    let (sharp, blurred) = (through(0.0), through(0.03));
+    assert!(
+        (blurred - sharp).abs() < 0.01 * sharp,
+        "the light of the frame is {blurred} through the lens, {sharp} through a pinhole"
+    );
 }
 
 #[test]
