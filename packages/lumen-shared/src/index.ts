@@ -5,7 +5,7 @@ export { expressions } from "./expressions.js";
 export { nodes } from "./nodes.js";
 export { audioClip, type AudioPlacement, type TimedAudioClip } from "./audio-clip.js";
 export { defineAssets, isAssetRef, type DefinedAssets } from "./assets.js";
-export { wgslShader } from "./shader.js";
+export { surfaceShader, wgslShader } from "./shader.js";
 export { defineComposition, defineProps, prop, type DefinedProps } from "./template.js";
 export type * from "@lumiscia/lumen-types";
 export type {
@@ -50,6 +50,9 @@ export type {
   RenderSettingsInput,
   RootDefinitionOptions,
   Size,
+  SurfaceMaterialInput,
+  SurfaceShader,
+  SurfaceShaderOptions,
   TemplateOutput,
   TemplateTimelineInput,
   TimelineInput,

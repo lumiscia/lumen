@@ -78,7 +78,7 @@ const mediaAudioKeys = [
   "pan",
 ] as const;
 
-/** The shader a `wgsl_shader` node input names, which `addNode` registers. Spreading keeps it. */
+/** The shader a `wgsl_shader` or `material_3d` input names, which `addNode` registers. Spreading keeps it. */
 export const shaderDefinition = Symbol("shaderDefinition");
 
 const shaderReference = "shader:";
@@ -851,20 +851,23 @@ export class Composition<Assets extends AssetRefRecord = AssetRefRecord> {
   }
 
   /**
-   * The composition's JSON, declaring the assets `assets` holds. Throws when a `wgsl_shader` names
+   * The composition's JSON, declaring the assets `assets` holds. Throws when a node names
    * a shader that no node added defines.
    */
   toJSON(): LumenComposition {
     const graphs = [this.#nodes, ...[...this.#compositions.values()].map((t) => t.template.nodes)];
     for (const node of graphs.flat()) {
-      const shader = node.type === "wgsl_shader" ? node.params?.shader : undefined;
+      const shader =
+        node.type === "wgsl_shader" || node.type === "material_3d"
+          ? node.params?.shader
+          : undefined;
       const name =
         typeof shader === "string" && shader.startsWith(shaderReference)
           ? shader.slice(shaderReference.length)
           : undefined;
       if (name !== undefined && !this.#shaders.has(name)) {
         throw new Error(
-          `Node \`${node.id}\` uses shader \`${name}\`, which no \`wgslShader({ name })\` node added defines.`,
+          `Node \`${node.id}\` uses shader \`${name}\`, which no node added with \`wgslShader({ name })\` or \`surfaceShader({ name })\` defines.`,
         );
       }
     }

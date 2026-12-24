@@ -745,6 +745,32 @@ export interface WgslShader<TUniforms extends WgslUniforms> {
   ) => NodeInput<"wgsl_shader">;
 }
 
+export interface SurfaceShaderOptions<TUniforms extends WgslUniforms> {
+  /** As in `wgslShader`: with a name, materials use the shader as `shader:<name>`. */
+  readonly name?: string;
+  readonly uniforms?: TUniforms;
+  /**
+   * WGSL that defines `fn surface(in: SurfaceInput, material: Surface) -> Surface` and reads
+   * `uniforms.<name>`; the struct is appended. The `material_3d` docs describe both types.
+   */
+  readonly shader: string;
+}
+
+/** A `material_3d`'s params besides its shader and uniforms, with its other node fields. */
+export type SurfaceMaterialInput = Omit<NodeInput<"material_3d">, "type" | "params"> & {
+  readonly params?: Omit<NonNullable<NodeInput<"material_3d">["params"]>, "shader" | "uniforms">;
+};
+
+export interface SurfaceShader<TUniforms extends WgslUniforms> {
+  /** The full shader source: `shader`, then the generated `Uniforms` struct. */
+  readonly source: string;
+  /** A `material_3d` running this shader with `values` as its uniforms. */
+  readonly material: (
+    values?: WgslUniformValues<TUniforms>,
+    input?: SurfaceMaterialInput,
+  ) => NodeInput<"material_3d">;
+}
+
 /** The value types a template prop can declare. */
 export type PropType = CompositionPropDeclaration["type"];
 
