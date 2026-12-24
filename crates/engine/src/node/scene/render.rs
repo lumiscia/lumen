@@ -1410,21 +1410,13 @@ impl RecordNode for Render3d {
             if std::mem::replace(&mut lit, true) {
                 continue;
             }
-            // Colour read with mattes may draw through a lens, which the camera builds the
-            // programs of but for those with mattes.
-            let splits: &[bool] = match color && mattes > 0 {
-                true => &[false, true],
-                false => &[false],
-            };
-            for &split in splits {
-                let (shader, _, extra_targets) = lit_programs(mattes, split, false);
-                for (depth, cull) in VARIANTS {
-                    let target = RenderTargetSpec {
-                        extra_targets,
-                        ..spec(depth, cull)
-                    };
-                    programs.render(shader, target, 0)?;
-                }
+            let (shader, _, extra_targets) = lit_programs(mattes, false, false);
+            for (depth, cull) in VARIANTS {
+                let target = RenderTargetSpec {
+                    extra_targets,
+                    ..spec(depth, cull)
+                };
+                programs.render(shader, target, 0)?;
             }
             crate::gpu::mips::programs(programs)?;
             // Mattes read alone resolve no colour and draw no background.

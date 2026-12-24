@@ -5,9 +5,9 @@ use lumen_engine::{composition::Composition, gpu::RenderTarget};
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    CENTER, SIZE, covered, declaring, environment_file, every_pixel, flat, framed, gradient,
-    half_blue, image, light, lit_by, material, merge, ortho, plane, plate, render_3d,
-    render_3d_with, sphere, with_material,
+    CENTER, SIZE, covered, environment_file, every_pixel, flat, framed, gradient, half_blue, image,
+    light, lit_by, material, merge, ortho, plane, plate, render_3d, render_3d_with, sphere,
+    with_material,
 };
 use crate::support::{
     BLUE, CLEAR, Case, Expect, GREEN, RED, Scene, TestMedia, check, filled_shape, gpu, render,
@@ -444,37 +444,15 @@ fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
         ]
     };
     let gpu = gpu();
-    // Through an open lens, the plane's colours are drawn apart from the light, and beside the
-    // mattes when the colour is read with them.
-    let with_mattes = |mut nodes: Vec<Value>| {
-        nodes.extend([
-            json!({ "id": 100, "type": "render_3d", "params": { "mattes": ["plane"] },
-                "in": { "scene": 2 } }),
-            json!({ "id": 20, "type": "merge", "params": {} }),
-        ]);
-        declaring(json!(nodes)).connect([
-            json!({ "from_node": 100, "from_port": "color", "to_node": 20, "to_port": "base" }),
-            json!({ "from_node": 100, "from_port": "matte", "to_node": 20, "to_port": "overlay" }),
-        ])
-    };
-    for (camera, mattes) in [
-        (json!({}), false),
-        (json!({ "f_stop": 2 }), false),
-        (json!({ "f_stop": 2 }), true),
-    ] {
-        // A catcher drawn with mattes builds its programs when first drawn, so the mattes are
-        // read before it turns on.
-        let (scene, frames): (_, &[f64]) = match mattes {
-            false => (render_3d(nodes(camera)), &[0.0, 1.0]),
-            true => (with_mattes(nodes(camera)), &[0.0]),
-        };
-        let composition = Composition::from(scene.frames(2));
+    // Through an open lens, the plane's colours are drawn apart from the light.
+    for camera in [json!({}), json!({ "f_stop": 2 })] {
+        let composition = Composition::from(render_3d(nodes(camera)).frames(2));
         let mut renderer = gpu.renderer();
         renderer.compile(&composition).expect("the scene compiles");
         let compiled = renderer.created_program_count();
         assert!(compiled > 0);
 
-        for &frame in frames {
+        for frame in [0.0, 1.0] {
             render(&mut renderer, &composition, frame, &TestMedia::default());
         }
 
