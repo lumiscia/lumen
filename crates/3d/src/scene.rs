@@ -270,6 +270,9 @@ pub struct Surface<T> {
     /// they take away, times the base colour's alpha. It hides what is behind it, casts no shadows
     /// and is drawn before other objects.
     pub shadow_catcher: bool,
+    /// Which of the frame's surface shaders, each a shader and its uniform values, the surface is
+    /// drawn with: its own programs run it between reading the surface and lighting it.
+    pub shader: Option<u32>,
 }
 
 impl<T> Default for Surface<T> {
@@ -299,6 +302,7 @@ impl<T> Default for Surface<T> {
             receive_shadows: true,
             unlit_shadows: 0.0,
             shadow_catcher: false,
+            shader: None,
         }
     }
 }

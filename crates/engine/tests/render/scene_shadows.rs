@@ -8,7 +8,8 @@ use crate::support::scene::{
     material, merge, model, plane, plate, quads, render_3d_with, with_material,
 };
 use crate::support::{
-    CLEAR, Case, Expect, Frame, RED, Scene, TestMedia, check, frame_of, gpu, render, scene,
+    CLEAR, Case, Expect, Frame, RED, Scene, TestMedia, check, frame_of, gpu, render,
+    render_working_space, scene,
 };
 
 /// `params` with shadows cast or not.
@@ -209,6 +210,71 @@ fn a_walking_models_shadow_takes_its_posed_shape() {
             "frame {at}: the shadow and outline differ at {off} of {area} pixels"
         );
     }
+}
+
+#[test]
+fn a_surface_shaders_cut_out_agrees_in_colour_mattes_data_and_shadows() {
+    // A card a unit above the ground whose shader cuts out its -X half.
+    let cut = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.base_color.a = select(1.0, 0.0, in.local.x < 0.0);
+    return out;
+}";
+    let card = || {
+        vec![
+            material(
+                2,
+                json!({ "shader": cut, "alpha_mode": "mask", "double_sided": true }),
+            ),
+            with_material(
+                json!({ "id": 1, "type": "shape_3d", "params": {
+                    "shape": "plane", "size": [2, 1, 2], "position": [0, 1, 0], "matte": "card" } }),
+                2,
+            ),
+        ]
+    };
+    let media = TestMedia::default();
+    let view = GroundView::WHOLE;
+    let (left, right) = (view.pixel(-0.5, 0.0), view.pixel(0.5, 0.0));
+    let mut objects = card();
+    objects.push(light(
+        60,
+        json!({ "light": "directional", "intensity": 3, "rotation": [-90, 0, 0],
+                "cast_shadows": true }),
+    ));
+    let shadow = frame_of(view.scene(objects, json!({})), &media);
+    assert!(
+        shadow.pixel(left.0, left.1)[0] > 60,
+        "the cut-out half casts no shadow"
+    );
+    assert_eq!(
+        shadow.pixel(right.0, right.1)[0],
+        0,
+        "the rest casts all of it"
+    );
+    // The card from above, as each output draws it.
+    let above = |output: &str| {
+        let mut nodes = card();
+        nodes.push(json!({ "id": 3, "type": "camera_3d", "params": {
+            "projection": "orthographic", "ortho_height": 6, "position": [0, 4, 0],
+            "rotation": [-90, 0, 0] } }));
+        nodes.push(merge(4, &[1, 3], json!({})));
+        render_3d_with(json!({ "output": output, "mattes": ["card"] }), nodes)
+    };
+    // Depth draws over white, and the others over transparent black.
+    for (output, nothing) in [("color", [0; 4]), ("normal", [0; 4]), ("depth", [255; 4])] {
+        let frame = frame_of(above(output), &media);
+        assert_eq!(
+            frame.pixel(left.0, left.1),
+            nothing,
+            "{output}: the cut-out half"
+        );
+        assert_ne!(frame.pixel(right.0, right.1), nothing, "{output}: the rest");
+    }
+    // A matte's first channel is red.
+    let matte = render_working_space(&mut gpu().renderer(), &above("matte").into(), 0.0, &media);
+    let coverage = |(x, y): (u32, u32)| matte[(y * SIZE.0 + x) as usize][0];
+    assert_eq!((coverage(left), coverage(right)), (0.0, 1.0), "matte");
 }
 
 #[test]

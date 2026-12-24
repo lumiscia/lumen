@@ -530,7 +530,7 @@ impl Collected {
         let mut inner = self.nested(matte);
         inner.instance_room = self.instance_room.saturating_sub(self.drawn);
         inner.add(cx, object.node)?;
-        self.reached = inner.reached;
+        self.rejoin(&mut inner);
         for object in &inner.scene.objects {
             let refused = if object.instanced.is_some() {
                 "copies of an instance_3d of more than one copy, or another particles_3d"
@@ -647,7 +647,7 @@ impl Collected {
     ) -> crate::Result<Option<Surface>> {
         let mut collected = self.nested(None);
         collected.add(cx, surface)?;
-        self.reached = collected.reached;
+        self.rejoin(&mut collected);
 
         let mut placed = Vec::new();
         for object in &collected.scene.objects {

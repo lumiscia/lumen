@@ -328,7 +328,7 @@ impl Collected {
         let mut inner = self.nested(matte);
         inner.instance_room = self.instance_room.saturating_sub(self.drawn) / count as usize;
         inner.add(cx, input.node)?;
-        self.reached = inner.reached;
+        self.rejoin(&mut inner);
 
         let copies = u64::from(count);
         let objects = self.drawn as u64 + inner.drawn as u64 * copies;

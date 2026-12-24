@@ -3148,6 +3148,53 @@ fn shader_code_that_does_not_compile_is_reported_at_its_line() {
     assert!(check_value(&document, None, None).is_empty());
 }
 
+#[cfg(all(feature = "3d", not(target_arch = "wasm32")))]
+#[test]
+fn surface_shader_problems_are_reported_at_the_material() {
+    let surface =
+        "fn surface(in: SurfaceInput, material: Surface) -> Surface {\n    return material;\n}";
+    // `shade` is the scene shader's, which a surface shader never sees.
+    let engine_name = format!("{surface}\n\nfn lit() -> vec4<f32> {{ return shade(); }}");
+    for (params, expected) in [
+        (
+            serde_json::json!({ "shader": surface, "shadow_catcher": true }),
+            "it can't have a surface `shader`",
+        ),
+        (
+            serde_json::json!({ "shader": "shader:glow" }),
+            "`shaders.glow` is not a material_3d's surface shader",
+        ),
+        (
+            serde_json::json!({ "shader": engine_name }),
+            "line 5, column 32: no definition in scope for identifier: `shade`",
+        ),
+    ] {
+        let document = serde_json::json!({
+            "timeline": { "fps": 30, "duration_frames": 1 },
+            "render_settings": { "width": 16, "height": 16 },
+            "shaders": { "glow": "@compute @workgroup_size(8, 8, 1) fn cs_main() {}" },
+            "nodes": [
+                { "id": 1, "type": "material_3d", "params": params },
+                { "id": 2, "type": "shape_3d" },
+                { "id": 3, "type": "render_3d" },
+                { "id": 4, "type": "media_output" }
+            ],
+            "connections": [
+                { "from_node": 1, "to_node": 2, "to_port": "material" },
+                { "from_node": 2, "to_node": 3, "to_port": "scene" },
+                { "from_node": 3, "to_node": 4, "to_port": "source" }
+            ]
+        });
+        let diagnostics = check_value(&document, None, None);
+        assert_eq!(
+            codes_and_paths(&diagnostics),
+            [("node.invalid_param", "/nodes/0/params/shader", Some(1))],
+            "{expected}"
+        );
+        assert!(diagnostics[0].message.contains(expected), "{diagnostics:?}");
+    }
+}
+
 #[test]
 fn shader_sources_are_limited_in_size() {
     use crate::node::processing::wgsl_shader::MAX_SHADER_SOURCE_BYTES as MAX;

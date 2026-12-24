@@ -30,13 +30,14 @@ use super::{
     Light3dKind, Material3dParams, MaterialAlphaMode, MatteNames, Model3d,
     PROJECTOR_WITHOUT_TEXTURE, Placement3d, Pose3d, Shape3d, Shape3dKind,
 };
-use crate::composition::SceneId;
+use crate::composition::{BlendSpace, SceneId};
 use crate::error::{LumenError, MediaError, MediaFailure, RenderError};
 use crate::gpu::evictions;
 use crate::gpu::frame_graph::{FrameCx, Raster};
 use crate::gpu::render_scale::device_rect;
 use crate::media::{AssetKind, FileKind, FileResolver, MediaIdentity};
 use crate::node::processing::RasterSampling;
+use crate::node::processing::wgsl_shader::SharedShader;
 use crate::node::{
     DelegateEvalContext, DelegateEvaluable, Node, NodeId, NodeKind, OutputRef, required_input,
 };
@@ -738,6 +739,7 @@ fn model_surface(
         receive_shadows: params.receive_shadows,
         unlit_shadows: 0.0,
         shadow_catcher: false,
+        shader: None,
     }
 }
 
@@ -888,6 +890,15 @@ struct PosedSkin {
     weight: f32,
 }
 
+/// A material's surface shader with its uniform values at the frame, which the objects it draws
+/// share.
+#[derive(Clone)]
+pub(crate) struct SurfaceShader {
+    pub(super) material: NodeId,
+    pub(super) shader: Arc<SharedShader>,
+    pub(super) uniforms: Vec<u8>,
+}
+
 /// The scene a `render_3d` draws, as far as its nodes have been walked.
 #[derive(Clone)]
 pub(crate) struct Collected {
@@ -913,6 +924,8 @@ pub(crate) struct Collected {
     pub(super) rasters: Vec<(OutputRef, Raster)>,
     /// The mesh of image planes, once the scene has one.
     pub(super) quad: Option<GpuMesh>,
+    /// The surface shaders that surfaces' `shader` indices name.
+    pub(super) shaders: Vec<SurfaceShader>,
     /// How many `instance_3d` nodes hold the scene being collected.
     nesting: u32,
     /// The most objects an `instance_3d` may bring the scene to, which is what the nodes holding it
@@ -942,6 +955,7 @@ impl Collected {
             indices: 0,
             rasters: Vec::new(),
             quad: None,
+            shaders: Vec::new(),
             nesting: 0,
             instance_room: MAX_SCENE_NODES,
             mattes,
@@ -954,14 +968,23 @@ impl Collected {
     }
 
     /// An empty scene for a node of this one to collect its input scene into, giving the objects
-    /// that name no matte `matte`.
-    pub(super) fn nested(&self, matte: Option<u8>) -> Self {
+    /// that name no matte `matte`. It takes this scene's surface shaders, so their indices stay
+    /// the scene's, and [`Self::rejoin`] gives them back.
+    pub(super) fn nested(&mut self, matte: Option<u8>) -> Self {
         let mut inner = Self::new(self.render_id, self.within.scene, self.mattes.clone());
+        inner.shaders = std::mem::take(&mut self.shaders);
         inner.reached = self.reached;
         inner.nesting = self.nesting + 1;
         inner.inherited_matte = matte;
         inner.within = self.within.clone();
         inner
+    }
+
+    /// Takes back what `inner`, which [`Self::nested`] made, counted and gathered of the whole
+    /// scene's.
+    pub(super) fn rejoin(&mut self, inner: &mut Self) {
+        self.reached = inner.reached;
+        self.shaders = std::mem::take(&mut inner.shaders);
     }
 
     /// The names of the render's mattes that no object takes.
@@ -1101,7 +1124,49 @@ impl Collected {
         }
         surface.nearest = params.sampling == RasterSampling::Nearest
             && (surface.texture.is_some() || surface.raster_maps != RasterMaps::default());
+        if let Some(shader) = &material.shared {
+            if params.shadow_catcher {
+                return Err(RenderError::evaluating::<super::Material3d>(
+                    material_id,
+                    super::SHADED_CATCHER,
+                )
+                .into());
+            }
+            let uniforms = shader.interface().uniform_bytes(
+                material_id,
+                &params.uniforms,
+                &cx.expr(),
+                BlendSpace::Linear,
+            )?;
+            surface.shader = Some(self.surface_shader(material_id, shader, uniforms));
+        }
         Ok(surface)
+    }
+
+    /// The index of `shader` with `uniforms` among the scene's surface shaders, added if it is
+    /// new, so the objects of one material share it.
+    fn surface_shader(
+        &mut self,
+        material: NodeId,
+        shader: &Arc<SharedShader>,
+        uniforms: Vec<u8>,
+    ) -> u32 {
+        let index = match self
+            .shaders
+            .iter()
+            .position(|known| known.shader.id() == shader.id() && known.uniforms == uniforms)
+        {
+            Some(index) => index,
+            None => {
+                self.shaders.push(SurfaceShader {
+                    material,
+                    shader: shader.clone(),
+                    uniforms,
+                });
+                self.shaders.len() - 1
+            }
+        };
+        index as u32
     }
 
     /// The raster wired into `input`, kept among those the scene shows.

@@ -22,6 +22,7 @@ mod region;
 pub(crate) mod render;
 #[cfg(feature = "3d")]
 mod solid_mesh;
+pub(crate) mod surface_shader;
 mod text_3d;
 #[cfg(feature = "3d")]
 mod text_mesh;
@@ -43,7 +44,8 @@ pub(crate) use region::REGION;
 pub use region::{Region, RegionDelegate};
 
 use crate::node::processing::RasterSampling;
-use crate::node::{Deferred, NodeId, NodeParams, OutputRef};
+use crate::node::processing::wgsl_shader::SharedShader;
+use crate::node::{Deferred, NodeId, NodeParams, OutputRef, ShaderUniforms};
 
 /// Where something sits and which way it faces.
 #[derive(Debug, Clone, lumen_macros::Delegate)]
@@ -171,6 +173,26 @@ pub struct Material3dParams {
     /// shadows, show the colour alone.
     #[meta()]
     pub projector_occlusion: bool,
+    /// A WGSL surface shader, or `shader:<name>` for the composition's `shaders` entry of that
+    /// name. It defines `fn surface(in: SurfaceInput, material: Surface) -> Surface`, which runs
+    /// after the params, `texture` and maps are read and before the surface is lit, in every pass
+    /// that draws the surface. It declares no bindings or entry points, may declare one
+    /// `var<uniform>` of a struct it declares, and reads `lumen.time`, `lumen.frame` and
+    /// `lumen.resolution`. Empty draws the material as it is. Unlike the other params it can't be
+    /// an expression, and a `shadow_catcher` can't have one. A source is at most 262144 bytes
+    /// (256 KiB).
+    #[meta(
+        name = "Surface shader",
+        format = "wgsl",
+        multiline,
+        recommended_rows = 10,
+        constant
+    )]
+    pub shader: String,
+    /// The surface shader's uniform struct field values by name, as `wgsl_shader`'s `uniforms`
+    /// takes them; unset fields are zero. Colours arrive in linear light.
+    #[meta(name = "Shader uniforms")]
+    pub uniforms: ShaderUniforms,
 }
 
 impl Default for Material3dParams {
@@ -192,6 +214,8 @@ impl Default for Material3dParams {
             shadow_catcher: false,
             sampling: RasterSampling::Linear,
             projector_occlusion: true,
+            shader: String::new(),
+            uniforms: ShaderUniforms::default(),
         }
     }
 }
@@ -210,7 +234,7 @@ impl Material3dParams {
 
 /// How a surface responds to light, for the 3D objects it is wired into through their `material`
 /// input. One `material_3d` can be wired to any number of objects, which then share its params,
-/// so changing it changes them all. Every param but `alpha_mode` takes an expression.
+/// so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
 /// Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
 /// an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
 /// `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through
@@ -269,6 +293,9 @@ pub struct Material3d {
     /// Tangent-space normals as a glTF normal map holds them, green pointing up the image.
     #[input(raster, optional)]
     pub normal_map: Option<OutputRef>,
+    /// The surface shader a literal `shader` stands for, set when the composition is built.
+    #[structural_hash(skip)]
+    pub(crate) shared: Option<std::sync::Arc<SharedShader>>,
 }
 
 impl Material3d {
@@ -284,6 +311,10 @@ impl Material3d {
 
 /// Why a shadow catcher can't be masked.
 const MASKED_CATCHER: &str = "a shadow catcher's alpha sets its coverage; it can't be masked";
+
+/// Why a shadow catcher can't have a surface shader.
+const SHADED_CATCHER: &str =
+    "a shadow catcher shows only the shadows falling on it; it can't have a surface `shader`";
 
 /// Why a `projector` does nothing.
 const PROJECTOR_WITHOUT_TEXTURE: &str = "a `projector` needs a `texture` to project";

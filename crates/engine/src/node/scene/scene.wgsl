@@ -364,6 +364,8 @@ struct Posed {
     uv1: vec2<f32>,
     color: vec4<f32>,
     tint: vec3<f32>,
+    // In the object's own space, after its morph targets and skin.
+    local: vec3<f32>,
 }
 
 fn data_vec3(at: u32) -> vec3<f32> {
@@ -420,6 +422,7 @@ fn posed(index: u32, copy: u32) -> Posed {
     out.tint = tint;
     out.object = oi;
     out.world = model * position;
+    out.local = position.xyz;
     // Unit length at each vertex, so that its length doesn't weigh how it is interpolated.
     out.normal = unit(turn * normal);
     out.uv = uv;
@@ -561,14 +564,8 @@ fn solid(o: Object, uv: vec2<f32>, uv1: vec2<f32>, vertex_alpha: f32, world: vec
         return true;
     }
     var alpha = o.base_color.a * vertex_alpha;
-    if (has(o.flags, FLAG_PROJECTED)) {
-        if (in_projection(o, world, face)) {
-            alpha *= textureSampleLevel(raster_tex, raster_sampler, projected_uv(o, world), 0.0).a;
-        }
-    } else if (has(o.flags, FLAG_RASTER)) {
-        // Level 0 reads no shared mip texel, so its footprint is none.
-        let at = in_part(o, uv, vec2<f32>(0.0), vec2<f32>(0.0));
-        alpha *= textureSampleLevel(raster_tex, raster_sampler, at.uv, 0.0).a;
+    if (has(o.flags, FLAG_PROJECTED | FLAG_RASTER)) {
+        alpha *= solid_texel(o, uv, world, face).a;
     }
     if (has(o.flags, FLAG_BASE_COLOR_MAP)) {
         let still = vec2<f32>(0.0);
@@ -576,6 +573,26 @@ fn solid(o: Object, uv: vec2<f32>, uv1: vec2<f32>, vertex_alpha: f32, world: vec
         alpha *= textureSampleLevel(base_color_map, base_color_sampler, at, 0.0).a;
     }
     return alpha >= select(0.5, o.alpha_cutoff, has(o.flags, FLAG_MASK));
+}
+
+// The texel of its raster `o` shows where it reads `uv`, at `world` on a face whose seen side's
+// normal is `face`, from the raster's full-size level as `solid` reads it, in linear light with
+// straight alpha. White where none of the raster shows.
+fn solid_texel(o: Object, uv: vec2<f32>, world: vec3<f32>, face: vec3<f32>) -> vec4<f32> {
+    if (has(o.flags, FLAG_PROJECTED)) {
+        if (in_projection(o, world, face)) {
+            return level0_texel(projected_uv(o, world));
+        }
+    } else if (has(o.flags, FLAG_RASTER)) {
+        // Level 0 reads no shared mip texel, so its footprint is none.
+        return level0_texel(in_part(o, uv, vec2<f32>(0.0), vec2<f32>(0.0)).uv);
+    }
+    return vec4<f32>(1.0);
+}
+
+fn level0_texel(uv: vec2<f32>) -> vec4<f32> {
+    let texel = textureSampleLevel(raster_tex, raster_sampler, uv, 0.0);
+    return vec4<f32>(lumen_working_to_linear(max(texel.rgb, vec3<f32>(0.0)) / max(texel.a, 1e-6)), texel.a);
 }
 
 // Writes depth from the view's light within its tile, where the surface is solid.
@@ -1176,58 +1193,56 @@ fn matte_texels(object: u32, alpha: f32) -> array<vec4<f32>, 2> {
     return array<vec4<f32>, 2>(vec4<f32>(channels.rgb, alpha), vec4<f32>(channels.a, 0.0, 0.0, alpha));
 }
 
-fn matted(in: VsOut, front: bool, sheen: bool) -> Matted {
-    let color = shade(in, front, sheen).color;
-    return Matted(color, matte_texels(in.object, color.a)[0]);
+fn matted(color: vec4<f32>, object: u32) -> Matted {
+    return Matted(color, matte_texels(object, color.a)[0]);
 }
 
-fn mattes(in: VsOut, front: bool, sheen: bool) -> Mattes {
-    let color = shade(in, front, sheen).color;
-    let matte = matte_texels(in.object, color.a);
+fn mattes(color: vec4<f32>, object: u32) -> Mattes {
+    let matte = matte_texels(object, color.a);
     return Mattes(color, matte[0], matte[1]);
 }
 
 @fragment
 fn fs_matte(in: VsOut, @builtin(front_facing) front: bool) -> Matted {
-    return matted(in, front, false);
+    return matted(shade(in, front, false).color, in.object);
 }
 
 @fragment
 fn fs_matte_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Matted {
-    return matted(in, front, true);
+    return matted(shade(in, front, true).color, in.object);
 }
 
 @fragment
 fn fs_mattes(in: VsOut, @builtin(front_facing) front: bool) -> Mattes {
-    return mattes(in, front, false);
+    return mattes(shade(in, front, false).color, in.object);
 }
 
 @fragment
 fn fs_mattes_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Mattes {
-    return mattes(in, front, true);
+    return mattes(shade(in, front, true).color, in.object);
 }
 
 @fragment
 fn fs_masked_matte(in: VsOut, @builtin(front_facing) front: bool) -> MaskedMatted {
-    let shaded = matted(in, front, false);
+    let shaded = matted(shade(in, front, false).color, in.object);
     return MaskedMatted(shaded.color, shaded.matte, in.clip.z);
 }
 
 @fragment
 fn fs_masked_matte_sheen(in: VsOut, @builtin(front_facing) front: bool) -> MaskedMatted {
-    let shaded = matted(in, front, true);
+    let shaded = matted(shade(in, front, true).color, in.object);
     return MaskedMatted(shaded.color, shaded.matte, in.clip.z);
 }
 
 @fragment
 fn fs_masked_mattes(in: VsOut, @builtin(front_facing) front: bool) -> MaskedMattes {
-    let shaded = mattes(in, front, false);
+    let shaded = mattes(shade(in, front, false).color, in.object);
     return MaskedMattes(shaded.color, shaded.matte, shaded.fourth, in.clip.z);
 }
 
 @fragment
 fn fs_masked_mattes_sheen(in: VsOut, @builtin(front_facing) front: bool) -> MaskedMattes {
-    let shaded = mattes(in, front, true);
+    let shaded = mattes(shade(in, front, true).color, in.object);
     return MaskedMattes(shaded.color, shaded.matte, shaded.fourth, in.clip.z);
 }
 
@@ -1251,37 +1266,36 @@ struct MaskedSplit {
     @builtin(frag_depth) depth: f32,
 }
 
-fn split(in: VsOut, front: bool, sheen: bool) -> Split {
-    let surface = shade(in, front, sheen);
-    let alpha = surface.color.a;
-    let matte = matte_texels(in.object, alpha);
+fn split(drawn: Drawn, object: u32) -> Split {
+    let alpha = drawn.color.a;
+    let matte = matte_texels(object, alpha);
     return Split(
-        vec4<f32>(surface.light.rgb, alpha),
-        vec4<f32>(surface.shown, alpha),
-        vec4<f32>(matte[1].r, alpha - surface.light.a, 0.0, alpha),
+        vec4<f32>(drawn.light.rgb, alpha),
+        vec4<f32>(drawn.shown, alpha),
+        vec4<f32>(matte[1].r, alpha - drawn.light.a, 0.0, alpha),
         matte[0],
     );
 }
 
 @fragment
 fn fs_split(in: VsOut, @builtin(front_facing) front: bool) -> Split {
-    return split(in, front, false);
+    return split(shade(in, front, false), in.object);
 }
 
 @fragment
 fn fs_split_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Split {
-    return split(in, front, true);
+    return split(shade(in, front, true), in.object);
 }
 
 @fragment
 fn fs_masked_split(in: VsOut, @builtin(front_facing) front: bool) -> MaskedSplit {
-    let s = split(in, front, false);
+    let s = split(shade(in, front, false), in.object);
     return MaskedSplit(s.light, s.shown, s.fourth, s.matte, in.clip.z);
 }
 
 @fragment
 fn fs_masked_split_sheen(in: VsOut, @builtin(front_facing) front: bool) -> MaskedSplit {
-    let s = split(in, front, true);
+    let s = split(shade(in, front, true), in.object);
     return MaskedSplit(s.light, s.shown, s.fourth, s.matte, in.clip.z);
 }
 
@@ -1329,7 +1343,7 @@ fn colors(in: VsOut, o: Object, uvs: Uvs, world_dx: vec3<f32>, world_dy: vec3<f3
 
 // What a surface draws: its displayed colour, for a pinhole, and the same split for a view through a
 // lens into the exposed light and the colour displayed as it is, each premultiplied by the alpha.
-struct Surface {
+struct Drawn {
     color: vec4<f32>,
     // The exposed light times how much of the surface shows it, which is its alpha.
     light: vec4<f32>,
@@ -1339,7 +1353,7 @@ struct Surface {
 
 // The lit colour of the surface, with its sheen when `sheen` is set. Each entry point passes a
 // constant, so the programs of surfaces without a sheen compile without its shading.
-fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
+fn shade(in: VsOut, front: bool, sheen: bool) -> Drawn {
     // Derivatives need uniform control flow, so they come before anything branches.
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
@@ -1374,24 +1388,13 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
         // A raster shown unlit keeps its colours as in 2D, whatever the exposure and tone mapping,
         // and the surface shows as it does without one where none of the raster shows.
         let unlit = plain.rgb + glow;
-        var color = mix(display(unlit), unlit * texel.rgb, shows);
         var kept = 1.0;
         if (o.unlit_shadows > 0.0 && has(o.flags, FLAG_RECEIVE_SHADOWS)) {
             let v = view_direction(in.world);
             let n = shading_normal(o, in.normal, v, front, uvs, world_dx, world_dy);
-            let face = lit_face(n, world_dx, world_dy);
-            let light = shadow_light(in.world, n, face, in.clip.xy);
-            let taken = select(0.0, 1.0 - light.y / light.x, light.x > 0.0);
-            kept = 1.0 - o.unlit_shadows * taken;
-            color *= kept;
+            kept = unlit_kept(o, in.world, n, lit_face(n, world_dx, world_dy), in.clip.xy);
         }
-        let clear = fog_transmittance(in.world);
-        let lit = (1.0 - shows) * kept * clear * base.a;
-        return Surface(
-            vec4<f32>(fogged(color, in.world) * base.a, base.a),
-            vec4<f32>(exposed(unlit) * lit, lit),
-            (unlit * texel.rgb * shows * kept * clear + globals.fog_color * (1.0 - clear)) * base.a,
-        );
+        return unlit_drawn(unlit, unlit * texel.rgb, shows, kept, in.world, base.a);
     }
 
     let v = view_direction(in.world);
@@ -1403,10 +1406,49 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
         let light = shadow_light(in.world, n, face, in.clip.xy);
         let shadow = select(0.0, 1.0 - (around + light.y) / (around + light.x), light.x > 0.0);
         let alpha = clamp(shadow * coverage * fog_transmittance(in.world), 0.0, 1.0);
-        return Surface(vec4<f32>(0.0, 0.0, 0.0, alpha), vec4<f32>(0.0), vec3<f32>(0.0));
+        return Drawn(vec4<f32>(0.0, 0.0, 0.0, alpha), vec4<f32>(0.0), vec3<f32>(0.0));
     }
-    let receives = has(o.flags, FLAG_RECEIVE_SHADOWS);
-    let n_dot_v = max(dot(n, v), 1e-4);
+    let metal_rough = metallic_roughness(o, uvs);
+    let color = lit(in.world, in.clip.xy, o, uvs, sheen, base.rgb, emissive, metal_rough.x, metal_rough.y, n, face, v);
+    return lit_drawn(color, in.world, base.a);
+}
+
+// What an unlit surface at `world` with alpha `alpha` draws: its colour `unlit` where none of its
+// raster shows, `raster` where `shows` of it does, which keeps its colours as in 2D whatever the
+// exposure and tone mapping, both times `kept`.
+fn unlit_drawn(unlit: vec3<f32>, raster: vec3<f32>, shows: f32, kept: f32, world: vec3<f32>, alpha: f32) -> Drawn {
+    var color = mix(display(unlit), raster, shows);
+    color *= kept;
+    let clear = fog_transmittance(world);
+    let lit = (1.0 - shows) * kept * clear * alpha;
+    return Drawn(
+        vec4<f32>(fogged(color, world) * alpha, alpha),
+        vec4<f32>(exposed(unlit) * lit, lit),
+        (raster * shows * kept * clear + globals.fog_color * (1.0 - clear)) * alpha,
+    );
+}
+
+// What a lit surface at `world` with alpha `alpha` draws of its light `color`.
+fn lit_drawn(color: vec3<f32>, world: vec3<f32>, alpha: f32) -> Drawn {
+    let clear = fog_transmittance(world);
+    let lit = clear * alpha;
+    return Drawn(
+        vec4<f32>(fogged(display(color), world) * alpha, alpha),
+        vec4<f32>(exposed(color) * lit, lit),
+        globals.fog_color * (1.0 - clear) * alpha,
+    );
+}
+
+// How much of its colour an unlit surface `o` at `world`, facing `n` with face `face`, keeps under
+// the shadows on it.
+fn unlit_kept(o: Object, world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, pixel: vec2<f32>) -> f32 {
+    let light = shadow_light(world, n, face, pixel);
+    let taken = select(0.0, 1.0 - light.y / light.x, light.x > 0.0);
+    return 1.0 - o.unlit_shadows * taken;
+}
+
+// `o`'s metalness and roughness where it reads `uvs`, with its maps, clamped to what is lit.
+fn metallic_roughness(o: Object, uvs: Uvs) -> vec2<f32> {
     var metallic = o.metallic;
     var roughness = o.roughness;
     if (has(o.flags, FLAG_METALLIC_ROUGHNESS_MAP)) {
@@ -1423,8 +1465,29 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
     if (has(o.flags, FLAG_METALLIC_RASTER)) {
         metallic *= raster_map(occlusion_map, occlusion_sampler, own).r;
     }
-    metallic = clamp(metallic, 0.0, 1.0);
-    roughness = clamp(roughness, 0.03, 1.0);
+    return vec2<f32>(clamp(metallic, 0.0, 1.0), clamp(roughness, 0.03, 1.0));
+}
+
+// The light `o` gives off at `world`, sample `pixel` of the target, from its base colour `base`,
+// its `emissive` light, `metallic` and `roughness`, lit by normal `n` with shadows tested off
+// `face` and seen along `v`, with its sheen when `sheen` is set. Its occlusion and sheen maps read
+// `uvs`.
+fn lit(
+    world: vec3<f32>,
+    pixel: vec2<f32>,
+    o: Object,
+    uvs: Uvs,
+    sheen: bool,
+    base: vec3<f32>,
+    emissive: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    n: vec3<f32>,
+    face: vec3<f32>,
+    v: vec3<f32>,
+) -> vec3<f32> {
+    let receives = has(o.flags, FLAG_RECEIVE_SHADOWS);
+    let n_dot_v = max(dot(n, v), 1e-4);
     // How much of the light from all around reaches the surface.
     var occlusion = 1.0;
     if (has(o.flags, FLAG_OCCLUSION_MAP)) {
@@ -1433,8 +1496,8 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
         occlusion = 1.0 + o.occlusion_strength * (texel.r - 1.0);
     }
     let alpha = roughness * roughness;
-    let diffuse_color = base.rgb * (1.0 - metallic);
-    let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
+    let diffuse_color = base * (1.0 - metallic);
+    let f0 = mix(vec3<f32>(0.04), base, metallic);
     // `KHR_materials_sheen`: a layer of fibres over the surface, which dims what is under it by
     // as much as it reflects.
     var sheen_color = vec3<f32>(0.0);
@@ -1459,7 +1522,7 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
 
     var color = vec3<f32>(0.0);
     for (var i = 0u; i < globals.light_count; i += 1u) {
-        let incoming = received(lights[i], in.world, n, face, receives, in.clip.xy);
+        let incoming = received(lights[i], world, n, face, receives, pixel);
         let l = incoming.direction;
         let radiance = incoming.radiance;
         let n_dot_l = dot(n, l);
@@ -1503,14 +1566,7 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
         color = direct + around * (1.0 - sheen_strength * sheen_view)
             + sheen_color * sheen_view * diffuse_environment(n) * occlusion;
     }
-    color += emissive;
-    let clear = fog_transmittance(in.world);
-    let lit = clear * base.a;
-    return Surface(
-        vec4<f32>(fogged(display(color), in.world) * base.a, base.a),
-        vec4<f32>(exposed(color) * lit, lit),
-        globals.fog_color * (1.0 - clear) * base.a,
-    );
+    return color + emissive;
 }
 
 // The normal `o` is lit by where its interpolated vertex normal is `normal` and the viewer is
@@ -1526,6 +1582,20 @@ fn shading_normal(
 ) -> vec3<f32> {
     // Whether this is the back of the surface by its winding, which is lit by its normal reversed.
     let back = front == has(o.flags, FLAG_MIRRORED);
+    let n = geometric_normal(o, normal, v, back, world_dx, world_dy);
+    return mapped_surface_normal(o, n, back, uvs, world_dx, world_dy);
+}
+
+// The normal `o` is lit by before its normal map where its interpolated vertex normal is
+// `normal`, the viewer is along `v`, and `back` says whether this is the back of the surface.
+fn geometric_normal(
+    o: Object,
+    normal: vec3<f32>,
+    v: vec3<f32>,
+    back: bool,
+    world_dx: vec3<f32>,
+    world_dy: vec3<f32>,
+) -> vec3<f32> {
     // A normal the world matrix flattened away, on a face it left without area, faces the viewer.
     var n = v;
     if (has(o.flags, FLAG_FLAT_NORMALS)) {
@@ -1539,6 +1609,19 @@ fn shading_normal(
             n = select(vertex, -vertex, back);
         }
     }
+    return n;
+}
+
+// `n`, the normal of `o` before its normal map on its back or front as `back` says, tilted by
+// its normal map where it reads `uvs`.
+fn mapped_surface_normal(
+    o: Object,
+    n: vec3<f32>,
+    back: bool,
+    uvs: Uvs,
+    world_dx: vec3<f32>,
+    world_dy: vec3<f32>,
+) -> vec3<f32> {
     if (has(o.flags, FLAG_NORMAL_MAP) || has(o.flags, FLAG_NORMAL_RASTER)) {
         var at = MapCoords(uvs.uv0, uvs.dx0, uvs.dy0);
         var texel: vec3<f32>;
@@ -1550,7 +1633,7 @@ fn shading_normal(
         }
         // The map tilts the surface's own side; its back is lit by that tilted normal reversed.
         let side = select(1.0, -1.0, back);
-        n = side * mapped_normal(side * n, texel, world_dx, world_dy, at.dx, at.dy, o.normal_scale);
+        return side * mapped_normal(side * n, texel, world_dx, world_dy, at.dx, at.dy, o.normal_scale);
     }
     return n;
 }
