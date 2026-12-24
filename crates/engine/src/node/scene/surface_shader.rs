@@ -111,7 +111,10 @@ pub(crate) fn load(source: &str) -> Result<(ShaderInterface, String), String> {
         return Err(signature.to_string());
     };
     let header = &tokens[surface + 1..];
-    let close = header.iter().position(|&token| token == ")");
+    let close = header
+        .iter()
+        .position(|&token| token == ")")
+        .filter(|_| header.first() == Some(&"("));
     let params = close.map(|close| {
         header[1..close]
             .split(|&token| token == ",")
@@ -327,5 +330,6 @@ fn surface(in: SurfaceInput, material: Surface) -> Surface {
                 .contains("`Surface` is declared by the surface prelude")
         );
         assert!(refused("fn surface(m: Surface) -> Surface { return m; }").contains("line 1"));
+        assert!(refused("fn surface) -> Surface { return material; }").contains("line 1"));
     }
 }
