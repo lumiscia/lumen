@@ -34,6 +34,14 @@ const MAX_BLOCKS: usize = 64;
 const SPOOL_MEMORY_BLOCKS: usize = 256;
 /// Excerpts of one source closer than this, a second, are decoded as one.
 const WINDOW_JOIN_FRAMES: u64 = super::AUDIO_SAMPLE_RATE as u64;
+/// Half-width of the windows [`peak_gains`] takes the minimum and the average over, 5 ms. The
+/// minimum then spans the half-period of 50 Hz, so a sine down to there that goes over full scale
+/// is turned down by a steady gain without distorting it, and a click dips the mix for 20 ms.
+const PEAK_HALF_WIDTH: usize = 240;
+/// Samples of the mix on each side of a sample that its gain depends on.
+const PEAK_REACH: usize = 2 * PEAK_HALF_WIDTH;
+/// A gain of 1 in the fixed point [`peak_gains`] averages in, so that it sums exactly.
+const GAIN_ONE: u64 = 1 << 24;
 
 /// A cached block: its source, the id of the spool it was read from if any, and its index.
 type BlockKey = (String, Option<u64>, u64);
@@ -47,6 +55,9 @@ pub struct AudioMixer<'a, P: MediaStore> {
     /// The cached blocks, oldest first.
     order: VecDeque<BlockKey>,
     spools: Spools,
+    /// The mix before its peaks are turned down, of the last samples mixed from the root sample
+    /// given, which a call that carries on from there reuses.
+    carry: Option<(u64, Vec<Vec<f32>>)>,
 }
 
 impl<'a, P: MediaStore> AudioMixer<'a, P> {
@@ -58,11 +69,72 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
             blocks: HashMap::new(),
             order: VecDeque::new(),
             spools: Spools::default(),
+            carry: None,
         }
     }
 
-    /// The mix of root samples `[start_sample, start_sample + frames)`, clamped to `[-1, 1]`.
+    /// The mix of root samples `[start_sample, start_sample + frames)`, turned down around peaks
+    /// over full scale by [`peak_gains`]. It mixes [`PEAK_REACH`] samples more on each side, and
+    /// reuses those the call before mixed when this one carries on from it.
     pub fn mix_range(&mut self, start_sample: u64, frames: usize) -> crate::Result<AudioBuffer> {
+        let first = start_sample.saturating_sub(PEAK_REACH as u64);
+        let end = start_sample
+            .saturating_add(frames as u64)
+            .saturating_add(PEAK_REACH as u64);
+        let carried = (self.carry.as_ref())
+            .filter(|(at, mix)| *at <= first && first < at + mix[0].len() as u64)
+            .map(|(at, mix)| at + mix[0].len() as u64)
+            .map_or(first, |carried| carried.min(end));
+        let tail = self.mix_unlimited(carried, end)?;
+        // Mixing the tail drops the carry if a source it read changed.
+        let head = match self.carry.take() {
+            Some((at, mut mix)) if carried > first => {
+                for channel in &mut mix {
+                    channel.truncate((carried - at) as usize);
+                    channel.drain(..(first - at) as usize);
+                }
+                mix
+            }
+            _ => self.mix_unlimited(first, carried)?,
+        };
+        let lead = PEAK_REACH - (start_sample - first) as usize;
+        let mix: Vec<Vec<f32>> = head
+            .into_iter()
+            .zip(tail)
+            .map(|(head, tail)| [vec![0.0; lead], head, tail].concat())
+            .collect();
+        let keep = mix[0].len().saturating_sub(2 * PEAK_REACH).max(lead);
+        self.carry = Some((
+            first + (keep - lead) as u64,
+            mix.iter().map(|channel| channel[keep..].to_vec()).collect(),
+        ));
+        let peaks: Vec<f32> = (mix[0].iter().zip(&mix[1]))
+            .map(|(left, right)| left.abs().max(right.abs()))
+            .collect();
+        let gains = peak_gains(&peaks);
+        let output = mix
+            .into_iter()
+            .map(|channel| {
+                let mut channel = channel[PEAK_REACH..PEAK_REACH + frames].to_vec();
+                if let Some(gains) = &gains {
+                    for (sample, gain) in channel.iter_mut().zip(gains) {
+                        *sample = (f64::from(*sample) * gain) as f32;
+                    }
+                }
+                clamp_mix(&mut channel);
+                channel
+            })
+            .collect();
+        Ok(AudioBuffer::from_channels(output))
+    }
+
+    /// The mix of root samples `[start, end)` on each channel, silent from the end of the timeline,
+    /// with its peaks as they are.
+    fn mix_unlimited(&mut self, start_sample: u64, end: u64) -> crate::Result<Vec<Vec<f32>>> {
+        if end <= start_sample {
+            return Ok(vec![Vec::new(); AUDIO_CHANNELS]);
+        }
+        let frames = (end - start_sample) as usize;
         let media: &dyn MediaStore = self.provider;
         let plan = plan(self.composition, Some(media), start_sample, frames as u64)?;
         let mut resolved = HashSet::new();
@@ -83,7 +155,7 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
         self.spools
             .retain(|source, first| playing.contains(&(source, first)));
         let mut output = vec![vec![0.0_f32; frames]; AUDIO_CHANNELS];
-        let end = start_sample.saturating_add(frames as u64);
+        let end = end.min(plan.end);
         for segment in &plan.segments {
             let first = start_sample.saturating_sub(segment.start);
             let last = end
@@ -112,10 +184,7 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
                 },
             )?;
         }
-        for channel in &mut output {
-            clamp_mix(channel);
-        }
-        Ok(AudioBuffer::from_channels(output))
+        Ok(output)
     }
 
     /// Source sample `at` of `source` on each channel, silent before its start and past its end,
@@ -163,6 +232,9 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
         self.blocks.retain(|(read, _, _), _| read != source);
         self.order.retain(|(read, _, _)| read != source);
         self.spools.retain(|read, _| read != source);
+        if self.resolvers.contains_key(source) {
+            self.carry = None;
+        }
         self.resolvers
             .insert(source.to_string(), (identity, resolver));
         Ok(())
@@ -437,6 +509,62 @@ fn play_segment<E>(
     Ok(())
 }
 
+/// The gains that keep the louder channel of a mix within full scale, for all but the first and
+/// last [`PEAK_REACH`] of `peaks`, the louder channel's magnitude at each sample, or `None` if no
+/// peak passes full scale. At each sample it takes the gain that would bring the peak there to
+/// full scale, takes the least of those within [`PEAK_HALF_WIDTH`], and averages that over a
+/// triangle as wide, so no sample passes full scale and the gain is exactly 1 away from peaks. It
+/// depends on nothing but the window, so a sample gets the same gain whatever range it is in.
+fn peak_gains(peaks: &[f32]) -> Option<Vec<f64>> {
+    if peaks.len() <= 2 * PEAK_REACH || !peaks.iter().any(|peak| *peak > 1.0) {
+        return None;
+    }
+    // Rounded down, and summed in integers, so sums are exact and never above the gain needed.
+    let fixed: Vec<u64> = (peaks.iter())
+        .map(|&peak| {
+            if peak > 1.0 {
+                (GAIN_ONE as f64 / f64::from(peak)).floor() as u64
+            } else {
+                GAIN_ONE
+            }
+        })
+        .collect();
+    // The least of each window, from the least so far within blocks of its width, both ways.
+    let width = 2 * PEAK_HALF_WIDTH + 1;
+    let mut forward = fixed.clone();
+    for i in 1..forward.len() {
+        if i % width != 0 {
+            forward[i] = forward[i].min(forward[i - 1]);
+        }
+    }
+    let mut backward = fixed;
+    for i in (0..backward.len() - 1).rev() {
+        if (i + 1) % width != 0 {
+            backward[i] = backward[i].min(backward[i + 1]);
+        }
+    }
+    let least: Vec<u64> = (0..=backward.len() - width)
+        .map(|i| backward[i].min(forward[i + width - 1]))
+        .collect();
+    // Two running sums over `PEAK_HALF_WIDTH + 1` samples make a triangle of that half-width.
+    let length = PEAK_HALF_WIDTH + 1;
+    let average = |values: &[u64]| -> Vec<u64> {
+        let mut sum: u64 = values[..length].iter().sum();
+        let mut sums = vec![sum];
+        for i in length..values.len() {
+            sum = sum + values[i] - values[i - length];
+            sums.push(sum);
+        }
+        sums
+    };
+    let scale = (length * length) as f64 * GAIN_ONE as f64;
+    Some(
+        (average(&average(&least)).into_iter())
+            .map(|sum| sum as f64 / scale)
+            .collect(),
+    )
+}
+
 /// Silences NaN and clamps the rest of a mix to `[-1, 1]`.
 fn clamp_mix(samples: &mut [f32]) {
     for sample in samples {
@@ -635,13 +763,14 @@ impl<S: PlanSource> PlanMixer<S> {
     }
 
     /// Adds root samples `[start, start + frames)` of the plan to `output`, interleaved stereo,
-    /// from its frame `at`, unclamped. Panics if `output` is shorter than that.
+    /// from its frame `at`, with peaks as they are, silent from the end of the timeline. Panics if
+    /// `output` is shorter than that.
     pub fn add(&self, output: &mut [f32], at: usize, start: u64, frames: usize) {
-        if frames == 0 {
+        let output = &mut output[at * AUDIO_CHANNELS..(at + frames) * AUDIO_CHANNELS];
+        let end = start.saturating_add(frames as u64).min(self.plan.end);
+        if end <= start {
             return;
         }
-        let output = &mut output[at * AUDIO_CHANNELS..(at + frames) * AUDIO_CHANNELS];
-        let end = start.saturating_add(frames as u64);
         let mut looked_at = 0;
         for index in self
             .spans
@@ -676,12 +805,29 @@ impl<S: PlanSource> PlanMixer<S> {
     }
 
     /// Mixes `pieces` into `frames` frames of interleaved stereo: each piece is `[at, start,
-    /// frames]`, root samples `[start, start + frames)` at output frame `at`. Pieces may overlap,
-    /// and the mix is clamped once all are in. Panics on a piece past the end of the output.
+    /// frames]`, root samples `[start, start + frames)` at output frame `at`, turned down around
+    /// peaks as [`AudioMixer::mix_range`] turns them down. Pieces may overlap, and the sum is
+    /// clamped once all are in. Panics on a piece past the end of the output.
     pub fn mix_pieces(&self, pieces: &[[u64; 3]], frames: usize) -> Vec<f32> {
         let mut output = vec![0.0; frames * AUDIO_CHANNELS];
         for &[at, start, count] in pieces {
-            self.add(&mut output, at as usize, start, count as usize);
+            let (at, count) = (at as usize, count as usize);
+            let first = start.saturating_sub(PEAK_REACH as u64);
+            let lead = PEAK_REACH - (start - first) as usize;
+            let mut mix = vec![0.0; (count + 2 * PEAK_REACH) * AUDIO_CHANNELS];
+            self.add(&mut mix, lead, first, count + 2 * PEAK_REACH - lead);
+            let peaks: Vec<f32> = (mix.as_chunks::<2>().0.iter())
+                .map(|[left, right]| left.abs().max(right.abs()))
+                .collect();
+            let gains = peak_gains(&peaks);
+            let mix = &mix[PEAK_REACH * AUDIO_CHANNELS..(PEAK_REACH + count) * AUDIO_CHANNELS];
+            let output = &mut output[at * AUDIO_CHANNELS..(at + count) * AUDIO_CHANNELS];
+            for (i, (sum, sample)) in output.iter_mut().zip(mix).enumerate() {
+                let gain = gains
+                    .as_ref()
+                    .map_or(1.0, |gains| gains[i / AUDIO_CHANNELS]);
+                *sum += (f64::from(*sample) * gain) as f32;
+            }
         }
         clamp_mix(&mut output);
         output
