@@ -418,40 +418,46 @@ fn a_planes_source_keeps_its_place_within_the_canvas_when_it_draws_less_than_all
 
 #[test]
 fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
-    let mut nodes = vec![
-        json!(filled_shape(
-            10,
-            json!({ "width": 16, "height": 16 }),
-            json!({})
-        )),
-        json!({ "id": 11, "type": "blur", "params": { "radius": 2 }, "in": { "source": 10 } }),
-        plane(1, 11, json!({ "width": 4 })),
-        // Shadows, and a catcher from the second frame on, that only an expression turns on.
-        json!({ "id": 3, "type": "shape_3d", "params": { "size": [0.5, 0.5, 0.5], "position": [0, 0, 1] } }),
-        material(6, json!({ "shadow_catcher": "=frame > 0" })),
-        with_material(
-            json!({ "id": 4, "type": "shape_3d", "params": {
-                "shape": "plane", "size": [6, 1, 6], "position": [0, -1, 0] } }),
-            6,
-        ),
-        light(
-            5,
-            json!({ "light": "directional", "rotation": [-60, 0, 0], "cast_shadows": true }),
-        ),
-        merge(2, &[1, 3, 4, 5], json!({})),
-    ];
-    let composition = Composition::from(render_3d(std::mem::take(&mut nodes)).frames(2));
+    let nodes = |camera: Value| {
+        vec![
+            json!(filled_shape(
+                10,
+                json!({ "width": 16, "height": 16 }),
+                json!({})
+            )),
+            json!({ "id": 11, "type": "blur", "params": { "radius": 2 }, "in": { "source": 10 } }),
+            plane(1, 11, json!({ "width": 4 })),
+            // Shadows, and a catcher from the second frame on, that only an expression turns on.
+            json!({ "id": 3, "type": "shape_3d", "params": { "size": [0.5, 0.5, 0.5], "position": [0, 0, 1] } }),
+            material(6, json!({ "shadow_catcher": "=frame > 0" })),
+            with_material(
+                json!({ "id": 4, "type": "shape_3d", "params": {
+                    "shape": "plane", "size": [6, 1, 6], "position": [0, -1, 0] } }),
+                6,
+            ),
+            light(
+                5,
+                json!({ "light": "directional", "rotation": [-60, 0, 0], "cast_shadows": true }),
+            ),
+            json!({ "id": 7, "type": "camera_3d", "params": camera }),
+            merge(2, &[1, 3, 4, 5, 7], json!({})),
+        ]
+    };
     let gpu = gpu();
-    let mut renderer = gpu.renderer();
-    renderer.compile(&composition).expect("the scene compiles");
-    let compiled = renderer.created_program_count();
-    assert!(compiled > 0);
+    // Through an open lens, the plane's colours are drawn apart from the light.
+    for camera in [json!({}), json!({ "f_stop": 2 })] {
+        let composition = Composition::from(render_3d(nodes(camera)).frames(2));
+        let mut renderer = gpu.renderer();
+        renderer.compile(&composition).expect("the scene compiles");
+        let compiled = renderer.created_program_count();
+        assert!(compiled > 0);
 
-    for frame in [0.0, 1.0] {
-        render(&mut renderer, &composition, frame, &TestMedia::default());
+        for frame in [0.0, 1.0] {
+            render(&mut renderer, &composition, frame, &TestMedia::default());
+        }
+
+        assert_eq!(renderer.created_program_count(), compiled);
     }
-
-    assert_eq!(renderer.created_program_count(), compiled);
 
     // A scene that shows its environment map behind it.
     let media = TestMedia::default().environment("sky.hdr", environment_file(16, 8, |_| Vec3::ONE));

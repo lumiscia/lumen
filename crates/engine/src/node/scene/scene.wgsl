@@ -1092,12 +1092,12 @@ fn shadow_light(world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, pixel: vec2<f32
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade(in, front, false);
+    return shade(in, front, false).color;
 }
 
 @fragment
 fn fs_sheen(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade(in, front, true);
+    return shade(in, front, true).color;
 }
 
 // Writing depth from the shader keeps Metal from writing it for the fragments a mask discards.
@@ -1108,12 +1108,12 @@ struct Shaded {
 
 @fragment
 fn fs_masked(in: VsOut, @builtin(front_facing) front: bool) -> Shaded {
-    return Shaded(shade(in, front, false), in.clip.z);
+    return Shaded(shade(in, front, false).color, in.clip.z);
 }
 
 @fragment
 fn fs_masked_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Shaded {
-    return Shaded(shade(in, front, true), in.clip.z);
+    return Shaded(shade(in, front, true).color, in.clip.z);
 }
 
 // The colour and mattes of a render with up to three matte names, the first three channels in red,
@@ -1156,12 +1156,12 @@ fn matte_texels(object: u32, alpha: f32) -> array<vec4<f32>, 2> {
 }
 
 fn matted(in: VsOut, front: bool, sheen: bool) -> Matted {
-    let color = shade(in, front, sheen);
+    let color = shade(in, front, sheen).color;
     return Matted(color, matte_texels(in.object, color.a)[0]);
 }
 
 fn mattes(in: VsOut, front: bool, sheen: bool) -> Mattes {
-    let color = shade(in, front, sheen);
+    let color = shade(in, front, sheen).color;
     let matte = matte_texels(in.object, color.a);
     return Mattes(color, matte[0], matte[1]);
 }
@@ -1210,6 +1210,60 @@ fn fs_masked_mattes_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Mask
     return MaskedMattes(shaded.color, shaded.matte, shaded.fourth, in.clip.z);
 }
 
+// What a view through a lens draws of a scene with colours already displayed, from unlit rasters,
+// fog or shadow catchers, beside its light: the exposed light, the displayed colour, the fourth
+// matte with how much of the alpha is displayed colour, and the first three mattes. Each is
+// premultiplied and has the surface's alpha, so that it blends as the colour does. A scene drawn
+// without mattes has no target for the last.
+struct Split {
+    @location(0) light: vec4<f32>,
+    @location(1) shown: vec4<f32>,
+    @location(2) fourth: vec4<f32>,
+    @location(3) matte: vec4<f32>,
+}
+
+struct MaskedSplit {
+    @location(0) light: vec4<f32>,
+    @location(1) shown: vec4<f32>,
+    @location(2) fourth: vec4<f32>,
+    @location(3) matte: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+fn split(in: VsOut, front: bool, sheen: bool) -> Split {
+    let surface = shade(in, front, sheen);
+    let alpha = surface.color.a;
+    let matte = matte_texels(in.object, alpha);
+    return Split(
+        vec4<f32>(surface.light.rgb, alpha),
+        vec4<f32>(surface.shown, alpha),
+        vec4<f32>(matte[1].r, alpha - surface.light.a, 0.0, alpha),
+        matte[0],
+    );
+}
+
+@fragment
+fn fs_split(in: VsOut, @builtin(front_facing) front: bool) -> Split {
+    return split(in, front, false);
+}
+
+@fragment
+fn fs_split_sheen(in: VsOut, @builtin(front_facing) front: bool) -> Split {
+    return split(in, front, true);
+}
+
+@fragment
+fn fs_masked_split(in: VsOut, @builtin(front_facing) front: bool) -> MaskedSplit {
+    let s = split(in, front, false);
+    return MaskedSplit(s.light, s.shown, s.fourth, s.matte, in.clip.z);
+}
+
+@fragment
+fn fs_masked_split_sheen(in: VsOut, @builtin(front_facing) front: bool) -> MaskedSplit {
+    let s = split(in, front, true);
+    return MaskedSplit(s.light, s.shown, s.fourth, s.matte, in.clip.z);
+}
+
 // What colours a surface of `o` before it is lit.
 struct Colors {
     // The raster's texel, and how much of it shows: all of it, or as much as the projector casts.
@@ -1252,9 +1306,19 @@ fn colors(in: VsOut, o: Object, uvs: Uvs, world_dx: vec3<f32>, world_dy: vec3<f3
     return Colors(texel, shows, plain, glow);
 }
 
+// What a surface draws: its displayed colour, for a pinhole, and the same split for a view through a
+// lens into the exposed light and the colour displayed as it is, each premultiplied by the alpha.
+struct Surface {
+    color: vec4<f32>,
+    // The exposed light times how much of the surface shows it, which is its alpha.
+    light: vec4<f32>,
+    // Unlit rasters and fog, which keep their colours whatever the exposure and tone mapping.
+    shown: vec3<f32>,
+}
+
 // The lit colour of the surface, with its sheen when `sheen` is set. Each entry point passes a
 // constant, so the programs of surfaces without a sheen compile without its shading.
-fn shade(in: VsOut, front: bool, sheen: bool) -> vec4<f32> {
+fn shade(in: VsOut, front: bool, sheen: bool) -> Surface {
     // Derivatives need uniform control flow, so they come before anything branches.
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
@@ -1290,15 +1354,23 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> vec4<f32> {
         // and the surface shows as it does without one where none of the raster shows.
         let unlit = plain.rgb + glow;
         var color = mix(display(unlit), unlit * texel.rgb, shows);
+        var kept = 1.0;
         if (o.unlit_shadows > 0.0 && has(o.flags, FLAG_RECEIVE_SHADOWS)) {
             let v = view_direction(in.world);
             let n = shading_normal(o, in.normal, v, front, uvs, world_dx, world_dy);
             let face = lit_face(n, world_dx, world_dy);
             let light = shadow_light(in.world, n, face, in.clip.xy);
             let taken = select(0.0, 1.0 - light.y / light.x, light.x > 0.0);
-            color *= 1.0 - o.unlit_shadows * taken;
+            kept = 1.0 - o.unlit_shadows * taken;
+            color *= kept;
         }
-        return vec4<f32>(fogged(color, in.world) * base.a, base.a);
+        let clear = fog_transmittance(in.world);
+        let lit = (1.0 - shows) * kept * clear * base.a;
+        return Surface(
+            vec4<f32>(fogged(color, in.world) * base.a, base.a),
+            vec4<f32>(exposed(unlit) * lit, lit),
+            (unlit * texel.rgb * shows * kept * clear + globals.fog_color * (1.0 - clear)) * base.a,
+        );
     }
 
     let v = view_direction(in.world);
@@ -1309,7 +1381,8 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> vec4<f32> {
         let around = luminance(diffuse_environment(n)) * PI;
         let light = shadow_light(in.world, n, face, in.clip.xy);
         let shadow = select(0.0, 1.0 - (around + light.y) / (around + light.x), light.x > 0.0);
-        return vec4<f32>(0.0, 0.0, 0.0, clamp(shadow * coverage * fog_transmittance(in.world), 0.0, 1.0));
+        let alpha = clamp(shadow * coverage * fog_transmittance(in.world), 0.0, 1.0);
+        return Surface(vec4<f32>(0.0, 0.0, 0.0, alpha), vec4<f32>(0.0), vec3<f32>(0.0));
     }
     let receives = has(o.flags, FLAG_RECEIVE_SHADOWS);
     let n_dot_v = max(dot(n, v), 1e-4);
@@ -1410,7 +1483,13 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> vec4<f32> {
             + sheen_color * sheen_view * diffuse_environment(n) * occlusion;
     }
     color += emissive;
-    return vec4<f32>(fogged(display(color), in.world) * base.a, base.a);
+    let clear = fog_transmittance(in.world);
+    let lit = clear * base.a;
+    return Surface(
+        vec4<f32>(fogged(display(color), in.world) * base.a, base.a),
+        vec4<f32>(exposed(color) * lit, lit),
+        globals.fog_color * (1.0 - clear) * base.a,
+    );
 }
 
 // The normal `o` is lit by where its interpolated vertex normal is `normal` and the viewer is
@@ -1546,51 +1625,16 @@ fn fogged(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
     return mix(globals.fog_color, color, fog_transmittance(world));
 }
 
-fn aces(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2
-        + 0.1191 * x - 0.00232;
-}
-
-// Minimal AgX, returned in linear light.
-fn agx(color: vec3<f32>) -> vec3<f32> {
-    let inset = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104),
-    );
-    let outset = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116),
-    );
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var v = inset * color;
-    v = clamp(log2(max(v, vec3<f32>(1e-10))), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    v = (v - min_ev) / (max_ev - min_ev);
-    v = outset * agx_contrast(v);
-    return pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2));
+// Scene light scaled by the exposure.
+fn exposed(color: vec3<f32>) -> vec3<f32> {
+    return max(color, vec3<f32>(0.0)) * globals.exposure;
 }
 
 // Scene light brought into the 0..1 range shown: exposed, then tone mapped. Done per surface,
-// before fog and blending.
+// before fog and blending, but for views through a lens, which keep the exposed light.
 fn display(color: vec3<f32>) -> vec3<f32> {
-    var exposed = max(color, vec3<f32>(0.0)) * globals.exposure;
-    if (globals.tone_mapping == 1u) {
-        exposed = aces(exposed);
-    } else if (globals.tone_mapping == 2u) {
-        exposed = agx(exposed);
+    if (globals.tone_mapping == TONE_LIGHT) {
+        return exposed(color);
     }
-    return clamp(exposed, vec3<f32>(0.0), vec3<f32>(1.0));
+    return tone_map(exposed(color), globals.tone_mapping);
 }
