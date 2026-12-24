@@ -1209,7 +1209,7 @@ fn measured_node_problem(node: &NodeKind, graph: &Graph) -> Option<String> {
             else {
                 return;
             };
-            let [ExprNode::Node(id)] = args.as_slice() else {
+            let [ExprNode::Node(id), ..] = args.as_slice() else {
                 return;
             };
             let found = match graph.nodes.get(id) {

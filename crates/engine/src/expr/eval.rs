@@ -425,8 +425,9 @@ pub(super) enum Op {
     ReadProperty(NodeId, String),
     /// `node(id)` outside a measurement, which fails when evaluated.
     NodeRef(NodeId),
-    /// `text_width(node(id))` or `text_height(node(id))`.
-    MeasureNode(BuiltinFn, NodeId),
+    /// `text_width(node(id))` or `text_height(node(id))`, with the step of the text measured in
+    /// place of the node's content when one is given.
+    MeasureNode(BuiltinFn, NodeId, Option<usize>),
     /// `instance_data('name')`, by the index of its list in the plan's `data`.
     Data(usize),
 }
@@ -579,12 +580,12 @@ impl Op {
             Op::Conditional(condition, when_true, when_false) => {
                 ([Some(*condition), Some(*when_true), Some(*when_false)], &[])
             }
+            Op::MeasureNode(_, _, text) => ([*text, None, None], &[]),
             Op::Literal(_)
             | Op::Constant(_)
             | Op::Global(_)
             | Op::ReadProperty(..)
             | Op::NodeRef(_)
-            | Op::MeasureNode(..)
             | Op::Data(_) => ([None; 3], &[]),
         };
         fixed.into_iter().flatten().chain(args.iter().copied())
@@ -801,7 +802,12 @@ impl EvalPlan {
                     node_id.0
                 )));
             }
-            Op::MeasureNode(builtin, node_id) => measure_node(*builtin, *node_id, ctx)?,
+            Op::MeasureNode(builtin, node_id, text) => {
+                let text = text
+                    .map(|text| self.evaluate_step(text, ctx, scratch))
+                    .transpose()?;
+                measure_node(*builtin, *node_id, text.as_ref(), ctx)?
+            }
             Op::Data(data) => self.data_value(*data, ctx)?,
         };
         if let Some(slot) = step.memo {
@@ -908,7 +914,10 @@ impl PlanBuilder<'_> {
             }
             ExprNode::Builtin(builtin, args) => match (builtin, args.as_slice()) {
                 (BuiltinFn::TextHeight | BuiltinFn::TextWidth, [ExprNode::Node(node_id)]) => {
-                    Op::MeasureNode(*builtin, *node_id)
+                    Op::MeasureNode(*builtin, *node_id, None)
+                }
+                (BuiltinFn::TextHeight | BuiltinFn::TextWidth, [ExprNode::Node(node_id), text]) => {
+                    Op::MeasureNode(*builtin, *node_id, Some(self.add(text)))
                 }
                 (BuiltinFn::InstanceData, [ExprNode::Literal(ExpressionValue::String(name))])
                     if let Some(data) = self.data_list(name) =>

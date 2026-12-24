@@ -513,9 +513,14 @@ impl Holding<'_, '_> {
                     node_id.0
                 )));
             }
-            Op::MeasureNode(builtin, node_id) => {
+            Op::MeasureNode(builtin, node_id, text) => {
                 self.measured = true;
-                (measure_node(*builtin, *node_id, ctx)?, Hold::at(frame))
+                let text = text.map(|text| self.step(text)).transpose()?;
+                let text = text.map(|text| text.value);
+                (
+                    measure_node(*builtin, *node_id, text.as_ref(), ctx)?,
+                    Hold::at(frame),
+                )
             }
             Op::Data(data) => (plan.data_value(*data, ctx)?, Hold::at(frame)),
         };
