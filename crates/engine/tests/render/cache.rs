@@ -145,11 +145,12 @@ fn a_gradient_that_reads_the_frame_is_not_kept_between_frames() {
 #[test]
 fn a_shader_is_kept_unless_it_can_read_the_time() {
     let gpu = gpu();
-    // The passes the frames after the first skip: the kept background, and the shader if it too.
+    // The passes the frames after the first skip: the kept backgrounds, and the shader if it is too.
     let skipped_per_frame = |shader: String| {
         let composition: Composition = canvas(vec![
             background(1, [200, 30, 30, 255]),
-            json!({ "id": 2, "type": "wgsl_shader", "in": { "source": 1 },
+            background(3, [30, 30, 200, 255]),
+            json!({ "id": 2, "type": "wgsl_shader", "in": { "source": [1, 3] },
                 "params": { "shader": shader } }),
             square(4, json!("=vec2(frame * 2, 6)"), 4, [30, 220, 60, 255]),
             merge(5, &[2, 4]),
@@ -168,7 +169,7 @@ fn a_shader_is_kept_unless_it_can_read_the_time() {
     };
     let fill = crate::shaders::fill_shader;
     let kept = skipped_per_frame(fill(
-        "vec4<f32>(0.0, lumen.resolution.x / 64.0, lumen.render_scale, 1.0)",
+        "textureLoad(input1, vec2<i32>(0), 0) * lumen.resolution.x / 64.0 * lumen.render_scale",
     ));
     let time = skipped_per_frame(fill("vec4<f32>(0.0, lumen.time, 0.5, 1.0)"));
     let whole = skipped_per_frame(

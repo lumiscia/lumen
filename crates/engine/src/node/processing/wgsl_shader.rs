@@ -228,8 +228,9 @@ impl SharedShader {
 
     fn new(source: Arc<str>, interface: ShaderInterface) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        // Nodes wire different numbers of inputs into one shader, so every input is declared.
         #[cfg(not(target_arch = "wasm32"))]
-        let reads_time = super::wgsl_compile::reads_time(&interface.assemble(&source, 1));
+        let reads_time = super::wgsl_compile::reads_time(&interface.assemble(&source, MAX_INPUTS));
         #[cfg(target_arch = "wasm32")]
         let reads_time = true;
         Arc::new(Self {
