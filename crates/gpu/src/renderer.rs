@@ -173,8 +173,7 @@ impl GpuSettings {
     pub(crate) fn required_features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let supported = adapter.features();
         let mut features = wgpu::Features::empty();
-        // Tracing long paths has hung AMD GPUs, so they do without.
-        if supported.contains(RAY_TRACING) && adapter.get_info().vendor != AMD {
+        if supported.contains(RAY_TRACING) {
             features |= RAY_TRACING;
         }
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
@@ -287,9 +286,6 @@ impl GpuSettings {
         }
     }
 }
-
-/// AMD's PCI vendor id.
-const AMD: u32 = 0x1002;
 
 /// What tracing rays through a scene of any number of meshes and textures needs of a device. A
 /// renderer's device has all of them or none.
