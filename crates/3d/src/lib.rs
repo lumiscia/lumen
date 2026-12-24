@@ -32,7 +32,7 @@ pub use mesh::{
 };
 pub use scene::{
     Blending, Filter, Instanced, MAP_SLOTS, MAX_PROJECTORS, MAX_SCENE_NODES, Map, MapUv, Maps,
-    Morph, Object, Orientation, Projector, Sampler, Scene, Surface, Wrap,
+    Morph, Object, Orientation, Projector, RasterMaps, Sampler, Scene, Surface, Wrap,
 };
 pub use shadow::{MAX_FILTER_TEXELS, MAX_SHADOW_LIGHTS, ShadowAtlas, ShadowView, atlas_side};
 pub use transform::{Transform, look_at, mirrors, normal_matrix, rotation};

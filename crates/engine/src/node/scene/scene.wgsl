@@ -39,6 +39,11 @@ const FLAG_PROJECTED: u32 = 131072u;
 // Has a map of its `KHR_materials_sheen` layer's colour or roughness.
 const FLAG_SHEEN_COLOR_MAP: u32 = 262144u;
 const FLAG_SHEEN_ROUGHNESS_MAP: u32 = 524288u;
+// Has a material_3d's roughness, metallic or normal map, a Lumen raster bound in place of the
+// glTF maps it doesn't have.
+const FLAG_ROUGHNESS_RASTER: u32 = 1048576u;
+const FLAG_METALLIC_RASTER: u32 = 2097152u;
+const FLAG_NORMAL_RASTER: u32 = 4194304u;
 // No vertex extras, in `Object::extras`.
 const NO_EXTRAS: u32 = 0xffffffffu;
 // A run of objects drawn once, in `Run::first_instance`.
@@ -244,7 +249,10 @@ struct Projector {
 // from the start, four words a vertex packing two 16-bit values to a word; then its vertex
 // extras and morph target displacements, where each object says.
 @group(0) @binding(9) var<storage, read> vertex_data: array<u32>;
-// A material's maps. Base colour and emissive are sRGB textures, read as linear light.
+// A material's maps. Base colour and emissive are sRGB textures, read as linear light. A
+// material_3d's maps, which never come with glTF ones, bind in their place: its roughness where
+// the metallic-roughness map does, its normals where the normal map does, and its metalness where
+// the occlusion map does.
 @group(0) @binding(10) var base_color_map: texture_2d<f32>;
 @group(0) @binding(11) var metallic_roughness_map: texture_2d<f32>;
 @group(0) @binding(12) var normal_map: texture_2d<f32>;
@@ -852,18 +860,26 @@ fn raster_texel(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(lumen_working_to_linear(max(texel.rgb, vec3<f32>(0.0)) / max(texel.a, 1e-6)), texel.a);
 }
 
-// The normal map's normal at `uv`, tilting `n` in the tangent frame the derivatives of the
-// surface's position and texture coordinates give, or `n` itself where they give none.
+// A material_3d's map, a Lumen raster, at `at`: its channels as stored, straight and
+// sRGB-encoded.
+fn raster_map(map: texture_2d<f32>, map_sampler: sampler, at: MapCoords) -> vec3<f32> {
+    let texel = textureSampleGrad(map, map_sampler, at.uv, at.dx, at.dy);
+    return lumen_straight_srgb(texel.rgb, texel.a);
+}
+
+// The normal map's texel `encoded`, from 0 to 1, read where texture coordinates change by `uv_dx`
+// and `uv_dy`, tilting `n` in the tangent frame the derivatives of the surface's position and
+// texture coordinates give, or `n` itself where they give none.
 fn mapped_normal(
     n: vec3<f32>,
-    uv: vec2<f32>,
+    encoded: vec3<f32>,
     world_dx: vec3<f32>,
     world_dy: vec3<f32>,
     uv_dx: vec2<f32>,
     uv_dy: vec2<f32>,
     scale: f32,
 ) -> vec3<f32> {
-    let texel = textureSampleGrad(normal_map, normal_sampler, uv, uv_dx, uv_dy).xyz * 2.0 - 1.0;
+    let texel = encoded * 2.0 - 1.0;
     let dy_perp = cross(world_dy, n);
     let dx_perp = cross(n, world_dx);
     // Solving for the frame divides by this determinant. Only its sign is kept, which orients the
@@ -1305,6 +1321,14 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> vec4<f32> {
         roughness *= texel.g;
         metallic *= texel.b;
     }
+    // A material_3d's maps read its own texture coordinates, whatever projects its raster.
+    let own = MapCoords(uvs.uv0, uvs.dx0, uvs.dy0);
+    if (has(o.flags, FLAG_ROUGHNESS_RASTER)) {
+        roughness *= raster_map(metallic_roughness_map, metallic_roughness_sampler, own).r;
+    }
+    if (has(o.flags, FLAG_METALLIC_RASTER)) {
+        metallic *= raster_map(occlusion_map, occlusion_sampler, own).r;
+    }
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.03, 1.0);
     // How much of the light from all around reaches the surface.
@@ -1415,11 +1439,18 @@ fn shading_normal(
             n = select(vertex, -vertex, back);
         }
     }
-    if (has(o.flags, FLAG_NORMAL_MAP)) {
+    if (has(o.flags, FLAG_NORMAL_MAP) || has(o.flags, FLAG_NORMAL_RASTER)) {
+        var at = MapCoords(uvs.uv0, uvs.dx0, uvs.dy0);
+        var texel: vec3<f32>;
+        if (has(o.flags, FLAG_NORMAL_RASTER)) {
+            texel = raster_map(normal_map, normal_sampler, at);
+        } else {
+            at = map_coords(o, SLOT_NORMAL, uvs);
+            texel = textureSampleGrad(normal_map, normal_sampler, at.uv, at.dx, at.dy).xyz;
+        }
         // The map tilts the surface's own side; its back is lit by that tilted normal reversed.
         let side = select(1.0, -1.0, back);
-        let at = map_coords(o, SLOT_NORMAL, uvs);
-        n = side * mapped_normal(side * n, at.uv, world_dx, world_dy, at.dx, at.dy, o.normal_scale);
+        n = side * mapped_normal(side * n, texel, world_dx, world_dy, at.dx, at.dy, o.normal_scale);
     }
     return n;
 }

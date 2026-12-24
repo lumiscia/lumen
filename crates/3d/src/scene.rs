@@ -114,6 +114,47 @@ impl<T> Maps<T> {
     }
 }
 
+/// Lumen rasters, premultiplied in the working space as `texture` is, that tune a surface through
+/// the mesh's first texture coordinates, read as `texture` is read. Each reads its channels as
+/// stored, straight and sRGB-encoded. A surface with any has no glTF metallic-roughness, normal or
+/// occlusion map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RasterMaps<T> {
+    /// Red multiplies the roughness.
+    pub roughness: Option<T>,
+    /// Red multiplies the metalness.
+    pub metallic: Option<T>,
+    /// Tangent-space normals as [`Maps::normal`] holds them.
+    pub normal: Option<T>,
+}
+
+impl<T> Default for RasterMaps<T> {
+    fn default() -> Self {
+        Self {
+            roughness: None,
+            metallic: None,
+            normal: None,
+        }
+    }
+}
+
+impl<T: Copy> RasterMaps<T> {
+    pub fn iter(&self) -> std::iter::Flatten<std::array::IntoIter<Option<T>, 3>> {
+        [self.roughness, self.metallic, self.normal]
+            .into_iter()
+            .flatten()
+    }
+
+    /// Each raster replaced as `replace` says.
+    pub fn map(&self, mut replace: impl FnMut(T) -> T) -> Self {
+        Self {
+            roughness: self.roughness.map(&mut replace),
+            metallic: self.metallic.map(&mut replace),
+            normal: self.normal.map(&mut replace),
+        }
+    }
+}
+
 /// Which of a mesh's texture coordinates a map reads, and how they are moved first, as
 /// `KHR_texture_transform` moves them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -189,6 +230,7 @@ pub struct Surface<T> {
     /// filtering it.
     pub nearest: bool,
     pub maps: Maps<T>,
+    pub raster_maps: RasterMaps<T>,
     /// The texture coordinates each map reads: base colour, metallic-roughness, normal, emissive,
     /// occlusion, sheen colour and sheen roughness.
     pub map_uvs: [MapUv; MAP_SLOTS],
@@ -238,6 +280,7 @@ impl<T> Default for Surface<T> {
             projector: None,
             nearest: false,
             maps: Maps::default(),
+            raster_maps: RasterMaps::default(),
             map_uvs: [MapUv::default(); MAP_SLOTS],
             vertex_colors: false,
             metallic: 0.0,

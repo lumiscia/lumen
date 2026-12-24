@@ -1254,6 +1254,8 @@ Params:
 
 How a surface responds to light, for the 3D objects it is wired into through their `material` input. One `material_3d` can be wired to any number of objects, which then share its params, so changing it changes them all. Every param but `alpha_mode` takes an expression. Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through the model's first texture coordinates, lit and shadowed like the rest of the surface, and filtered as an image plane's source is unless `sampling` is `nearest`. Its alpha counts where the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`, `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a `projector`; an `image_plane_3d` shows its own source and fails with either.
 
+`roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same texture coordinates and as `sampling` says, with or without a `texture`. With a `projector` they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores. The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
+
 A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d` would choose it, in place of texture coordinates, so it shows on any object but an image plane, `instance_3d` copies included. Each point of the surface takes the texel the projector sees it at: the texture fills the projector's view at the texture's own aspect ratio, with the camera's `fov` or `ortho_height`, `near` and `far`. Faces turned away from the projector, points outside its view and, with `projector_occlusion`, points it can't see show `color` alone. The projector stands where its own scene places it, whatever places the objects, at the frame being drawn, so a moving camera moves the projection: a plate projected onto geometry wants a still `camera_3d` of its own, apart from the camera the scene is drawn from. A `projector` without a `texture` fails `check`.
 
 `alpha_mode` `mask` draws a cut-out card, such as a `text` raster on an `image_plane_3d` whose material is unlit and double-sided, with the opaque objects so it orders correctly where cards cross. As a glTF `MASK` material does, it shows only the texels that reach `alpha_cutoff`.
@@ -1264,6 +1266,9 @@ Inputs:
 
 - `texture`: raster, optional
 - `projector`: scene, optional
+- `roughness_map`: raster, optional
+- `metallic_map`: raster, optional
+- `normal_map`: raster, optional
 
 Params:
 
@@ -1273,12 +1278,13 @@ Params:
 - **`color`** ([color](#type-color); default `[255,255,255,255]`) Base colour, which multiplies the `texture` on a shape or model and the raster on an image plane.
 - **`double_sided`** (boolean; default `false`) Draws the back of each face too.
 - **`emissive`** (number, at least 0; default `0`) Light the surface gives off on its own, as a multiple of its base colour.
-- **`metallic`** (number, 0 to 1; default `0`) 0 is a dielectric such as plastic, 1 a bare metal.
+- **`metallic`** (number, 0 to 1; default `0`) 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a map does nothing at the default of 0: set this to 1 to let the map decide.
+- **`normal_scale`** (number; default `1`) How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says.
 - **`opacity`** (number, 0 to 1; default `1`) Opacity multiplier. With `alpha_mode` `blend`, anything below 1 is drawn blended, after opaque objects.
 - **`projector_occlusion`** (boolean; default `true`) With a `projector` wired, surfaces the projector can't see, behind surfaces that cast shadows, show the colour alone.
 - **`receive_shadows`** (boolean; default `true`) Darkens where shadows fall on it. An unlit surface shows them as `unlit_shadows` says.
-- **`roughness`** (number, 0 to 1; default `0.5`) 0 is a mirror finish, 1 fully diffuse.
-- **`sampling`** (`"nearest"` | `"linear"`; default `"linear"`) How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each pixel the one texel under it at any size, for pixel art.
+- **`roughness`** (number, 0 to 1; default `0.5`) 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to let the map decide.
+- **`sampling`** (`"nearest"` | `"linear"`; default `"linear"`) How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest` gives each pixel the one texel under it at any size, for pixel art.
 - **`shadow_catcher`** (boolean; default `false`) Shows nothing but the shadows falling on it, as transparent black that darkens what the render is composited over by as much light as the shadows take away, times the colour's alpha, the opacity and, on an image plane, its raster's alpha, whatever `unlit` says. It shows none of its colours, hides what is behind it wherever that alpha isn't 0, and casts no shadows, so a ground plane catching a model's shadow can stand in for the floor of 2D footage behind it.
 - **`unlit`** (boolean; default `false`) Shows the base colour as is, ignoring lights.
 - **`unlit_shadows`** (number, 0 to 1; default `0`) How much an unlit surface darkens where shadows fall on it, from 0, which shows none, to 1, where a fully shadowed point is black. Lit surfaces ignore it, as do surfaces that don't receive shadows.
