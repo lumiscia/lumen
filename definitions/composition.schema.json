@@ -13073,7 +13073,7 @@
                       }
                     ],
                     "default": "",
-                    "description": "WGSL compute shader, or `shader:<name>` for the composition's `shaders` entry of that name.\nIts entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude\nprovides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`,\n`render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and\n`camera_position`. A source is at most 262144 bytes (256 KiB).",
+                    "description": "WGSL compute shader, or `shader:<name>` for the composition's `shaders` entry of that name.\nIts entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude\nprovides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`,\n`render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and\n`camera_position`. A source is at most 262144 bytes (256 KiB). A literal source that can't\nread `time` or `frame` is drawn once while its inputs and uniforms hold still.",
                     "title": "Shader source",
                     "x-lumen-constraints": {
                       "format": "wgsl",

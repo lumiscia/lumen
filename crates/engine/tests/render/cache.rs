@@ -142,6 +142,67 @@ fn a_gradient_that_reads_the_frame_is_not_kept_between_frames() {
     assert!(third == uncached(&mut reference, &composition, 3.0));
 }
 
+#[test]
+fn a_shader_is_kept_unless_it_can_read_the_time() {
+    let gpu = gpu();
+    // The passes the frames after the first skip: the kept backgrounds, and the shader if it is too.
+    let skipped_per_frame = |shader: String| {
+        let composition: Composition = canvas(vec![
+            background(1, [200, 30, 30, 255]),
+            background(3, [30, 30, 200, 255]),
+            json!({ "id": 2, "type": "wgsl_shader", "in": { "source": [1, 3] },
+                "params": { "shader": shader } }),
+            square(4, json!("=vec2(frame * 2, 6)"), 4, [30, 220, 60, 255]),
+            merge(5, &[2, 4]),
+        ])
+        .into();
+        let (mut renderer, mut reference) = (gpu.renderer(), gpu.renderer());
+        let mut skipped = Vec::new();
+        for frame in 0..4 {
+            let pixels = at(&mut renderer, &composition, f64::from(frame));
+            assert!(pixels == uncached(&mut reference, &composition, f64::from(frame)));
+            skipped.push(renderer.skipped_pass_count());
+        }
+        let per_frame = skipped[1];
+        assert_eq!(skipped, [0, per_frame, 2 * per_frame, 3 * per_frame]);
+        per_frame
+    };
+    let fill = crate::shaders::fill_shader;
+    let kept = skipped_per_frame(fill(
+        "textureLoad(input1, vec2<i32>(0), 0) * lumen.resolution.x / 64.0 * lumen.render_scale",
+    ));
+    let time = skipped_per_frame(fill("vec4<f32>(0.0, lumen.time, 0.5, 1.0)"));
+    let whole = skipped_per_frame(
+        "@compute @workgroup_size(8, 8, 1) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+            let globals = lumen;
+            textureStore(output, vec2<i32>(id.xy), vec4<f32>(0.0, globals.resolution.x / 64.0, 0.5, 1.0));
+        }"
+        .to_string(),
+    );
+    assert!(kept > time, "{kept} passes skipped, {time} with the time");
+    assert_eq!(time, whole, "a shader that copies `lumen` is not kept");
+}
+
+#[cfg(feature = "3d")]
+#[test]
+fn a_shader_reading_a_moving_camera_is_drawn_again() {
+    let composition: Composition = canvas(vec![
+        background(1, [200, 30, 30, 255]),
+        json!({ "id": 2, "type": "camera_3d", "params": { "position": "=vec3(frame * 2, 0, 5)" } }),
+        json!({ "id": 3, "type": "wgsl_shader", "in": { "source": 1, "camera": 2 },
+            "params": { "shader": crate::shaders::fill_shader(
+                "vec4<f32>(lumen.camera_position.x / 8.0, 0.0, 0.0, 1.0)"
+            ) } }),
+    ])
+    .into();
+    let gpu = gpu();
+    let (mut renderer, mut reference) = (gpu.renderer(), gpu.renderer());
+    let first = at(&mut renderer, &composition, 0.0);
+    let third = at(&mut renderer, &composition, 3.0);
+    assert_ne!(pixel(&first, 20, 1), pixel(&third, 20, 1));
+    assert!(third == uncached(&mut reference, &composition, 3.0));
+}
+
 /// A `tile` template of two canvas-wide halves, whose node ids repeat the root's, and one or two
 /// clips of it, the second moved to the right half.
 fn tile_clips(clips: Value, template_nodes: Value) -> Composition {
