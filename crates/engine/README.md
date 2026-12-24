@@ -481,6 +481,12 @@ or without `range_end_seconds` the `duration_seconds × speed` the clip covers. 
 `pan`, from -1 to 1, pans as the Web Audio stereo panner pans a stereo source: towards one side,
 that side's channel takes in the other on an equal-power curve, so a centred clip is unchanged.
 
+Clips sum into the mix. Where the sum would pass full scale, both channels are turned down
+together, smoothly over 10 ms either side of the peak, rather than cut off, so a loud moment dips
+the mix a little instead of crackling. The gain at a sample depends only on the mix within those
+10 ms, so a render that starts partway through matches the same part of a whole one, and a mix
+that never passes full scale is unchanged. The mix is silent from the end of the timeline.
+
 `audio::plan` compiles each audio timeline once, places clips by sample, and evaluates only
 animated gains every 512 samples, moving linearly in between, into segments that
 `audio::AudioMixer` plays. The browser preview plays the same plan, so

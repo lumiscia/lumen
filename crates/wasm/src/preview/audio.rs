@@ -132,7 +132,8 @@ impl LumenPreviewController {
         Ok(())
     }
 
-    /// `frames` frames of the planned audio, interleaved stereo and clamped to `[-1, 1]`.
+    /// `frames` frames of the planned audio, interleaved stereo and turned down around peaks over
+    /// full scale as a render's mix is.
     /// `pieces` holds three numbers for each run of the timeline to play: the output frame it
     /// starts at, the timeline sample it starts from, and its frames. The rest is silent.
     #[wasm_bindgen(js_name = "mixAudio")]

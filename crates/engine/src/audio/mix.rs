@@ -108,11 +108,8 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
             first + (keep - lead) as u64,
             mix.iter().map(|channel| channel[keep..].to_vec()).collect(),
         ));
-        let peaks: Vec<f32> = (0..mix[0].len())
-            .map(|i| {
-                mix.iter()
-                    .fold(0.0, |peak, channel| channel[i].abs().max(peak))
-            })
+        let peaks: Vec<f32> = (mix[0].iter().zip(&mix[1]))
+            .map(|(left, right)| left.abs().max(right.abs()))
             .collect();
         let gains = peak_gains(&peaks);
         let output = mix
@@ -133,14 +130,13 @@ impl<'a, P: MediaStore> AudioMixer<'a, P> {
 
     /// The mix of root samples `[start, end)` on each channel, silent from the end of the timeline,
     /// with its peaks as they are.
-    fn mix_unlimited(&mut self, start: u64, end: u64) -> crate::Result<Vec<Vec<f32>>> {
-        if end <= start {
+    fn mix_unlimited(&mut self, start_sample: u64, end: u64) -> crate::Result<Vec<Vec<f32>>> {
+        if end <= start_sample {
             return Ok(vec![Vec::new(); AUDIO_CHANNELS]);
         }
-        let frames = (end - start) as usize;
+        let frames = (end - start_sample) as usize;
         let media: &dyn MediaStore = self.provider;
-        let plan = plan(self.composition, Some(media), start, frames as u64)?;
-        let start_sample = start;
+        let plan = plan(self.composition, Some(media), start_sample, frames as u64)?;
         let mut resolved = HashSet::new();
         for segment in &plan.segments {
             let voice = &plan.voices[segment.voice];
@@ -533,21 +529,23 @@ fn peak_gains(peaks: &[f32]) -> Option<Vec<f64>> {
             }
         })
         .collect();
+    // The least of each window, from the least so far within blocks of its width, both ways.
     let width = 2 * PEAK_HALF_WIDTH + 1;
-    let mut least = Vec::with_capacity(fixed.len() + 1 - width);
-    let mut rising: VecDeque<usize> = VecDeque::new();
-    for (i, &gain) in fixed.iter().enumerate() {
-        while rising.back().is_some_and(|&kept| fixed[kept] >= gain) {
-            rising.pop_back();
-        }
-        rising.push_back(i);
-        if rising[0] + width <= i {
-            rising.pop_front();
-        }
-        if i + 1 >= width {
-            least.push(fixed[rising[0]]);
+    let mut forward = fixed.clone();
+    for i in 1..forward.len() {
+        if i % width != 0 {
+            forward[i] = forward[i].min(forward[i - 1]);
         }
     }
+    let mut backward = fixed;
+    for i in (0..backward.len() - 1).rev() {
+        if (i + 1) % width != 0 {
+            backward[i] = backward[i].min(backward[i + 1]);
+        }
+    }
+    let least: Vec<u64> = (0..=backward.len() - width)
+        .map(|i| backward[i].min(forward[i + width - 1]))
+        .collect();
     // Two running sums over `PEAK_HALF_WIDTH + 1` samples make a triangle of that half-width.
     let length = PEAK_HALF_WIDTH + 1;
     let average = |values: &[u64]| -> Vec<u64> {
@@ -767,7 +765,7 @@ impl<S: PlanSource> PlanMixer<S> {
     /// Adds root samples `[start, start + frames)` of the plan to `output`, interleaved stereo,
     /// from its frame `at`, with peaks as they are, silent from the end of the timeline. Panics if
     /// `output` is shorter than that.
-    fn add(&self, output: &mut [f32], at: usize, start: u64, frames: usize) {
+    pub fn add(&self, output: &mut [f32], at: usize, start: u64, frames: usize) {
         let output = &mut output[at * AUDIO_CHANNELS..(at + frames) * AUDIO_CHANNELS];
         let end = start.saturating_add(frames as u64).min(self.plan.end);
         if end <= start {
