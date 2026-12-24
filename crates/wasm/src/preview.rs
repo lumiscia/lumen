@@ -970,7 +970,7 @@ mod tests {
             "connections": [{ "from_node": 1, "to_node": 2, "to_port": "source" }]
         }"#;
         let composition = lumen_engine::json::parse(document).unwrap();
-        let rendered = analyse_levels(&composition, &Decoded(samples.clone())).unwrap();
+        let rendered = analyse_levels(&composition, &Decoded(samples.clone()), || false).unwrap();
         let rendered = &rendered["song"];
         let low = Band {
             low: 20.0,

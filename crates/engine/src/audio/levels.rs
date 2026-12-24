@@ -285,10 +285,11 @@ pub fn level_requests(composition: &Composition) -> BTreeMap<String, Vec<Band>> 
 }
 
 /// The levels of every source `composition` reads with `audio_level`, each decoded once from
-/// `store` for all its bands.
+/// `store` for all its bands. Once `stop` says so, it ends without the sources it hasn't finished.
 pub fn analyse_levels(
     composition: &Composition,
     store: &dyn MediaStore,
+    stop: impl Fn() -> bool,
 ) -> Result<BTreeMap<String, Arc<SourceLevels>>, MediaError> {
     let mut analysed = BTreeMap::new();
     for (source, bands) in level_requests(composition) {
@@ -297,6 +298,9 @@ pub fn analyse_levels(
         let mut analyser = LevelAnalyser::new(&bands);
         let mut start = 0;
         while end.is_none_or(|end| start < end) {
+            if stop() {
+                return Ok(analysed);
+            }
             let wanted = end.map_or(CHUNK_FRAMES, |end| CHUNK_FRAMES.min((end - start) as usize));
             let chunk = audio.resolve_range(start, wanted)?;
             let channels = chunk.channels();

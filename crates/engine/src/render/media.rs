@@ -19,7 +19,7 @@ use crate::{
 use anyhow::{Context, anyhow};
 
 use super::{
-    Error, ErrorCode, RenderConfig,
+    CancelToken, Error, ErrorCode, RenderConfig,
     fonts::{FontCatalog, ResolvedFont},
     job::VideoDevice,
 };
@@ -87,9 +87,14 @@ impl LocalMediaStore {
         }
     }
 
-    /// Analyses each source `composition` reads with `audio_level`, before its first frame.
-    pub fn analyse_levels(&mut self, composition: &Composition) -> Result<(), MediaError> {
-        self.levels = crate::audio::analyse_levels(composition, self)?;
+    /// Analyses each source `composition` reads with `audio_level`, before its first frame, unless
+    /// `cancel` is cancelled first.
+    pub fn analyse_levels(
+        &mut self,
+        composition: &Composition,
+        cancel: &CancelToken,
+    ) -> Result<(), MediaError> {
+        self.levels = crate::audio::analyse_levels(composition, self, || cancel.is_cancelled())?;
         Ok(())
     }
 

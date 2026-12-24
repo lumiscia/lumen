@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::MutexGuard};
 
-use crate::composition::Composition;
+use crate::{composition::Composition, media::MediaStore as _};
 use lumen_ffmpeg::{
     AudioRangeReader, DecodeMode, DecodedVideoFrame, EncoderQuality, InputContext, VideoDecoder,
     VideoDecoderConfig, VideoEncoderChoice, YuvVideoFrame,
@@ -1527,4 +1527,11 @@ fn a_range_reads_the_levels_a_full_render_reads() {
     };
     let reds: Vec<_> = [12, 36, 60, 71].map(red).into();
     assert!(reds.is_sorted() && reds[3] >= 250, "{reds:?}");
+
+    // Analysing a sound ends as soon as the render is cancelled.
+    let mut store = LocalMediaStore::new(setup.media.path().into(), &RenderConfig::default());
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    store.analyse_levels(&composition, &cancel).unwrap();
+    assert!(store.audio_levels("voice.wav").is_none());
 }
