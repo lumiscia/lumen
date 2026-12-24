@@ -2445,14 +2445,14 @@ fn mip_rasters(
         .iter()
         .map(|&(node, raster)| (raster.tex, (node, raster)))
         .collect();
-    let shown = |surface: &lumen_3d::Surface<TexRef>| {
+    let rasters_of = |surface: &lumen_3d::Surface<TexRef>| {
         surface
             .texture
             .into_iter()
             .chain(surface.raster_maps.iter())
     };
     if collected.scene.objects.iter().any(|object| {
-        shown(&object.surface).next().is_some() && Some(object.mesh) != collected.quad
+        rasters_of(&object.surface).next().is_some() && Some(object.mesh) != collected.quad
     }) {
         collected.place_bounds();
     }
@@ -2464,7 +2464,7 @@ fn mip_rasters(
         .iter()
         .filter(|object| !object.surface.nearest)
     {
-        for tex in shown(&object.surface) {
+        for tex in rasters_of(&object.surface) {
             let Some(&(_, raster)) = rasters.get(&tex) else {
                 continue;
             };

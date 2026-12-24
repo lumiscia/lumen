@@ -139,6 +139,7 @@ impl<T> Default for RasterMaps<T> {
 }
 
 impl<T: Copy> RasterMaps<T> {
+    /// The rasters it has.
     pub fn iter(&self) -> std::iter::Flatten<std::array::IntoIter<Option<T>, 3>> {
         [self.roughness, self.metallic, self.normal]
             .into_iter()
