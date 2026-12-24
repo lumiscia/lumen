@@ -245,12 +245,54 @@ fn denoising_brings_few_samples_near_many() {
 }
 
 #[test]
+fn a_model_is_traced_as_it_is_posed_at_each_frame() {
+    if !traces_rays() {
+        return;
+    }
+    // Two of one model, posed apart. Their edges and textures are filtered differently.
+    let nodes = [("Walk", -0.6), ("Run", 0.8)].iter().zip([1, 2]);
+    let mut nodes: Vec<Value> = nodes
+        .map(|(&(clip, y), id)| fox(id, json!({ "animation": clip, "position": [0, y - 0.6, 0], "scale": [0.013, 0.013, 0.013] })))
+        .collect();
+    nodes.push(light(
+        3,
+        json!({ "light": "directional", "rotation": [-40, 25, 0], "intensity": 3 }),
+    ));
+    nodes.push(merge(4, &[1, 2, 3], json!({})));
+    let media = fox_media();
+    let at = |frame: f64, traced: bool| {
+        let params = json!({ "environment": 0, "supersample": 4, "path_tracing": traced, "path_bounces": 0,
+            "path_denoise": false });
+        let scene = render_3d_with(params, nodes.clone()).frames(30).fps(30.0);
+        gpu().with_renderer(|renderer| render(renderer, &scene.into(), frame, &media))
+    };
+    let differing = |a: &Frame, b: &Frame| {
+        every_pixel()
+            .filter(|&(x, y)| (0..4).any(|c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c]) > 40))
+            .count()
+    };
+    let [first, later] = [0.0, 9.0].map(|frame| [false, true].map(|traced| at(frame, traced)));
+    let moved = differing(&first[0], &later[0]);
+    for [rasterized, traced] in [first, later] {
+        let off = differing(&rasterized, &traced);
+        assert!(
+            off * 4 < moved,
+            "{off} pixels aren't as rasterized, where {moved} move"
+        );
+    }
+}
+
+#[test]
 fn a_scene_that_cannot_be_traced_is_rasterized_with_a_warning() {
     let scene = |traced: bool| {
-        let nodes = vec![fox(1, json!({}))];
+        let nodes = vec![
+            json!({ "id": 1, "type": "shape_3d", "params": { "size": [0.2, 0.2, 0.2] } }),
+            json!({ "id": 2, "type": "particles_3d", "params": { "count": 8, "speed": 1 },
+                "in": { "object": 1 } }),
+        ];
         render_3d_with(json!({ "path_tracing": traced }), nodes)
     };
-    let media = fox_media();
+    let media = TestMedia::default();
     let rasterized = drawn(scene(false), &media);
     let mut renderer = gpu().renderer();
     let traced = render(&mut renderer, &scene(true).into(), 0.0, &media);

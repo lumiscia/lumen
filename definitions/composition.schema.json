@@ -10092,7 +10092,7 @@
                   },
                   "path_tracing": {
                     "default": false,
-                    "description": "Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each\nother, light bounces between them, and rect lights cast shadows that soften with distance.\nIt draws the same materials, lights, environment and lens, and antialiases and blurs with\n`path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU\nor a scene with skinned or morphed models, surface shaders, projected textures or GPU\nparticles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`\nwarning. The browser preview always draws it that way, without one.",
+                    "description": "Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each\nother, light bounces between them, and rect lights cast shadows that soften with distance.\nIt draws the same materials, lights, environment and lens, and antialiases and blurs with\n`path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU\nor a scene with surface shaders, projected textures or GPU\nparticles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`\nwarning. The browser preview always draws it that way, without one.",
                     "title": "Path Tracing",
                     "type": "boolean",
                     "x-lumen-kind": "bool",

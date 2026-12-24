@@ -261,6 +261,8 @@ enum RecordedPass {
     Clear {
         texture: TexRef,
     },
+    /// Builds one of the frame's ray scenes.
+    RayScene(u32),
     /// Submits the passes before it apart from those after it.
     Submit,
     /// Runs one of the frame's `host_work` once the passes before it have finished.
@@ -305,7 +307,7 @@ impl RecordedPass {
                 visit(destination);
             }
             Self::Clear { texture } => visit(texture),
-            Self::Submit | Self::Host(_) => {}
+            Self::RayScene(_) | Self::Submit | Self::Host(_) => {}
         }
     }
 }
@@ -523,7 +525,7 @@ impl Recorder {
         self.passes.clear();
         self.host_work.clear();
         if !self.rays.scenes.is_empty() {
-            self.rays.scenes.clear();
+            self.forget_ray_scenes();
             self.purge_groups(|res| matches!(res, KeyRes::RayScene(_)));
         }
         if !self.buffer_lists.is_empty() || !self.texture_lists.is_empty() {
@@ -722,6 +724,13 @@ impl Recorder {
         }
         self.buffers.push(Some(buffer));
         BufRef(self.buffers.len() as u32 - 1)
+    }
+
+    pub fn buffer_size(&self, buffer: BufRef) -> u64 {
+        self.buffers[buffer.0 as usize]
+            .as_ref()
+            .expect("adopted buffer")
+            .size()
     }
 
     /// Lets go of an adopted buffer and the bind groups holding it.
