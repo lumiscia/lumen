@@ -838,11 +838,23 @@ fn validate_builtin_call(spec: &BuiltinSpec, args: &[ExprNode]) -> Result<(), Ex
         )));
     }
     if matches!(spec.builtin, BuiltinFn::TextHeight | BuiltinFn::TextWidth)
-        && matches!(args, [ExprNode::Node(_), _, ..])
+        && let [ExprNode::Node(_), rest @ ..] = args
     {
-        return Err(error(
-            "`node(id)` does not accept override arguments".to_string(),
-        ));
+        return match rest {
+            [] => Ok(()),
+            [text] => match static_kind(text) {
+                Some(kind) if kind != ValueKind::String => Err(error(format!(
+                    "the text measured in a node's style must be a string, got {}",
+                    kind.name()
+                ))),
+                _ => Ok(()),
+            },
+            _ => Err(error(
+                "`node(id)` takes only the text to measure in its style, such as \
+                 `text_width(node(1), 'Hello')`"
+                    .to_string(),
+            )),
+        };
     }
     let second = args.get(1).and_then(static_kind);
     let second_is_key = second == Some(ValueKind::Key);

@@ -116,6 +116,45 @@ Nodes get their ids when the composition is assembled. A node read only by an ex
 
 `e.keyframes` takes its keys as arguments or as one non-empty array, after an optional easing, as in `e.keyframes(e.frame, "smooth", keys)`. `e.num(value)` makes a number an expression and returns an expression as it is. `e.text_width` and `e.text_height` take a font asset as the font family, as in `e.text_width("Interview", 72, 0, assets.Inter)`, which reads it by its alias, `'Inter'`.
 
+Given a text node and a string, `e.text_width` and `e.text_height` measure that string as if it were the node's content, with every other param of the node: font, size, weight, spacing, wrapping and line height. A caption's highlight can follow the words said so far:
+
+```ts
+import { composition, expressions as e, nodes as n } from "@lumiscia/lumen-shared";
+
+const line = "Good morning, everyone";
+const said = e.when(e.frame.lt(12), "Good", e.when(e.frame.lt(24), "Good morning,", line));
+const caption = n.text({ content: line, font_size: 64, color: "#111111", position: [96, 400] });
+const highlight = n.shape_2d({
+  position: [80, 392],
+  width: e.text_width(caption, said).add(32),
+  height: e.text_height(caption).add(16),
+  border_radius: 12,
+});
+
+export const film = composition({
+  timeline: { duration_seconds: 2 },
+  root: n.merge({
+    base: n.render_2d({ drawing: n.fill_2d({ geometry: highlight, paint: "#ffd23f" }) }),
+    overlay: caption,
+  }),
+});
+```
+
+```json
+{
+  "id": 1,
+  "type": "shape_2d",
+  "params": {
+    "position": [80, 392],
+    "width": "=(text_width(node(0), if((frame < 12), 'Good', if((frame < 24), 'Good morning,', 'Good morning, everyone'))) + 32)",
+    "height": "=(text_height(node(0)) + 16)",
+    "border_radius": 12
+  }
+}
+```
+
+The string can be any string expression, such as part of a prop. Spans style parts of the node's own content, so a node with spans measures the string in the node's params alone. A node measuring other text in its own style from its `content` is a cycle, and an error.
+
 ## Assets
 
 A composition declares every media file it reads, with its kind: `video`, `audio`, `image`, `font`, `model`, `environment` or `lut`. `defineAssets` returns a typed reference for each name, and `composition({ assets })` writes the declarations into the JSON:

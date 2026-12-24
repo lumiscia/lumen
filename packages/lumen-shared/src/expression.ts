@@ -143,7 +143,7 @@ export function node<T extends Value = never>(
   return readNode<T>(target, property);
 }
 
-/** A node `textWidth` and `textHeight` measure with all its params. */
+/** A node `textWidth` and `textHeight` measure with all its params, with its own content or other text. */
 export type MeasuredText = TypedNode<"text" | "text_2d">;
 
 /** The measuring builtins' params, with a font asset allowed as `fontFamily`. */
@@ -153,7 +153,7 @@ type FontAssetParams<P extends readonly unknown[]> = {
 
 type Measure<F extends (...args: never[]) => Expr<number>> = F &
   ((...args: FontAssetParams<Parameters<F>>) => Expr<number>) &
-  ((node: MeasuredText) => Expr<number>);
+  ((node: MeasuredText, text?: Arg<string>) => Expr<number>);
 
 const measuredKinds: ReadonlySet<string> = new Set(["text", "text_2d"]);
 
@@ -175,9 +175,9 @@ function measured(
           `\`${name}\` measures a \`text\` or \`text_2d\` node, not a \`${String(type)}\`.`,
         );
       }
-      if (args.length > 1) {
+      if (args.length > 2 || (args.length === 2 && typeof args[1] === "number")) {
         throw new TypeError(
-          `\`${name}\` of a node takes no other arguments; it uses the node's params.`,
+          `\`${name}\` of a node takes only the text to measure in its style; it uses the node's params.`,
         );
       }
     }
@@ -190,15 +190,17 @@ function measured(
 
 /**
  * Laid-out width of a string as a `text` node with these params draws it, or of a `text` or
- * `text_2d` node with all its params: `textWidth(title)` is `text_width(node(id))`. The font
- * family may be a font asset, which is read by its alias.
+ * `text_2d` node with all its params: `textWidth(title)` is `text_width(node(id))`, and
+ * `textWidth(title, "Good")` measures "Good" as if it were the node's content, in the node's
+ * params without its spans. The font family may be a font asset, which is read by its alias.
  */
 export const textWidth = measured("textWidth", measureWidth) as Measure<typeof measureWidth>;
 
 /**
  * Laid-out height of a string as a `text` node with these params draws it, or of a `text` or
- * `text_2d` node with all its params: `textHeight(title)` is `text_height(node(id))`. The font
- * family may be a font asset, which is read by its alias.
+ * `text_2d` node with all its params: `textHeight(title)` is `text_height(node(id))`, and
+ * `textHeight(title, "Good")` measures "Good" as if it were the node's content, in the node's
+ * params without its spans. The font family may be a font asset, which is read by its alias.
  */
 export const textHeight = measured("textHeight", measureHeight) as Measure<typeof measureHeight>;
 

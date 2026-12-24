@@ -368,7 +368,7 @@ export const expressionBuiltins = [
         "name": "line_height"
       }
     ],
-    "doc": "Laid-out height of a string as a `text` node with these params draws it, e.g. `text_height('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_height(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included.",
+    "doc": "Laid-out height of a string as a `text` node with these params draws it, e.g. `text_height('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_height(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included. `text_height(node(id), text)` measures `text` as if it were that node's content, e.g. the words of a caption said so far; spans style parts of the node's own content, so `text` takes the node's params alone.",
     "maxArgs": 8,
     "minArgs": 1,
     "name": "text_height",
@@ -409,7 +409,7 @@ export const expressionBuiltins = [
         "name": "line_height"
       }
     ],
-    "doc": "Laid-out width of a string as a `text` node with these params draws it, e.g. `text_width('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_width(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included.",
+    "doc": "Laid-out width of a string as a `text` node with these params draws it, e.g. `text_width('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_width(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included. `text_width(node(id), text)` measures `text` as if it were that node's content, e.g. the words of a caption said so far; spans style parts of the node's own content, so `text` takes the node's params alone.",
     "maxArgs": 8,
     "minArgs": 1,
     "name": "text_width",
