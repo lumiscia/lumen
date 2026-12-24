@@ -7,9 +7,9 @@ use lumen_engine::{
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    CENTER, SIZE, covered, environment_file, every_pixel, flat, fox, fox_media, framed, image,
-    listed, lit_by, material, merge, model, plane, plate, quads, render_3d, render_3d_with, sphere,
-    unlit, with_material,
+    CENTER, SIZE, covered, environment_file, every_pixel, flat, fox, fox_media, framed, gradient,
+    image, listed, lit_by, material, merge, model, plane, plate, quads, render_3d, render_3d_with,
+    sphere, unlit, with_material,
 };
 use crate::support::{
     BLUE, CLEAR, Case, Expect, Frame, GREEN, RED, Scene, TestMedia, check, frame_of, gpu, render,
@@ -1104,4 +1104,54 @@ fn a_closed_lens_or_one_sample_draws_a_pinhole_and_an_open_lens_blurs_what_is_ou
         "the card's matte blurs with its colour: {}",
         card(CENTER + 1)
     );
+}
+
+#[test]
+fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rasters_colours() {
+    // A light 20 times brighter than white, 4 pixels across and out of focus, in front of an unlit
+    // plane showing a gradient, in focus and filling the view. The plane is half opaque and glows,
+    // so that much of it is brighter than its alpha covers.
+    let scene = |camera: Value| {
+        render_3d_with(
+            json!({ "tone_mapping": "aces" }),
+            vec![
+                material(11, json!({ "color": [255, 255, 255, 255], "emissive": 20 })),
+                with_material(
+                    json!({ "id": 1, "type": "shape_3d", "params": {
+                        "size": [0.016, 0.016, 0.01], "position": [0, 0, 3.5] } }),
+                    11,
+                ),
+                plate(10),
+                material(12, json!({ "unlit": true, "emissive": 1, "opacity": 0.5 })),
+                with_material(plane(2, 10, json!({ "width": 0.875 })), 12),
+                json!({ "id": 3, "type": "camera_3d", "params": {
+                    "fov": 10, "position": [0, 0, 5], "focus_distance": 5, "f_stop": camera } }),
+                merge(4, &[1, 2, 3], json!({})),
+            ],
+        )
+    };
+    let gpu = gpu();
+    let media = gradient();
+    let draw = |f_stop: f64| {
+        gpu.with_renderer(|renderer| render(renderer, &scene(json!(f_stop)).into(), 0.0, &media))
+    };
+    let (pinhole, lens) = (draw(0.0), draw(2.0));
+    for (x, y) in [(4, 4), (60, 8), (8, 60), (56, 56)] {
+        let (sharp, blurred) = (pinhole.pixel(x, y), lens.pixel(x, y));
+        assert!(
+            sharp.iter().zip(blurred).all(|(&a, b)| a.abs_diff(b) <= 1),
+            "the plane at ({x}, {y}) is {blurred:?} through the lens, {sharp:?} through a pinhole"
+        );
+    }
+    for x in [CENTER - 4, CENTER + 4] {
+        assert!(
+            pinhole.pixel(x, CENTER)[..3].iter().any(|&c| c < 200),
+            "the light is sharp through a pinhole"
+        );
+        let glow = lens.pixel(x, CENTER);
+        assert!(
+            glow.iter().all(|&c| c >= 250),
+            "the blurred light is white at ({x}, {CENTER}): {glow:?}"
+        );
+    }
 }

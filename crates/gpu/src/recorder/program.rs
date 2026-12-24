@@ -178,7 +178,7 @@ pub struct RenderTargetSpec {
 }
 
 /// The most colour targets a draw writes beside its first.
-pub const MAX_EXTRA_TARGETS: usize = 2;
+pub const MAX_EXTRA_TARGETS: usize = 3;
 
 impl RenderTargetSpec {
     /// A target without depth or culling.

@@ -1035,9 +1035,11 @@ pub struct Render3dParams {
     #[meta(min = 1, max = 4, enforced_min, step = 1)]
     pub supersample: i64,
     /// Views through the camera's lens averaged for its depth of field, each a draw of the scene
-    /// at the supersampled size: more is a smoother blur. Does nothing while the camera's `f_stop`
-    /// is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are
-    /// drawn from the centre of the lens, sharp.
+    /// at the supersampled size: more is a smoother blur. They are averaged as light and then tone
+    /// mapped, so a highlight brighter than white blurs at its full brightness, while unlit rasters
+    /// and the fog keep their colours. Does nothing while the camera's `f_stop` is 0 or its
+    /// projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the
+    /// centre of the lens, sharp.
     #[meta(min = 1, max = 64, enforced_min, step = 1)]
     pub dof_samples: i64,
     /// Exposure adjustment in stops before tone mapping.
