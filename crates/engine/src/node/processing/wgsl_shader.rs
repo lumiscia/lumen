@@ -60,8 +60,8 @@ use crate::{
     error::{At, DocumentError, LumenError, RenderError},
     expr::{Expression, ExpressionContext, ExpressionValue},
     node::{
-        Deferred, DelegateEvalContext, NodeId, NodeKind, NodeParams, OutputRef, ShaderUniformValue,
-        ShaderUniforms,
+        Deferred, DelegateEvalContext, JsonNode, NodeId, NodeKind, NodeParams, OutputRef,
+        ShaderUniformValue, ShaderUniforms,
     },
 };
 
@@ -208,6 +208,9 @@ pub(crate) struct SharedShader {
     /// Whether the shader can read `lumen.time` or `lumen.frame`, so that its output can change
     /// with nothing else changing. A build that can't parse the shader says it can.
     reads_time: bool,
+    /// The module a material_3d's surface shader draws with, or `None` for a `wgsl_shader`'s
+    /// compute shader, which is assembled for each number of inputs.
+    surface: Option<Arc<str>>,
 }
 
 impl SharedShader {
@@ -226,11 +229,12 @@ impl SharedShader {
         }
     }
 
-    fn new(source: Arc<str>, interface: ShaderInterface) -> Arc<Self> {
+    fn new(source: Arc<str>, interface: ShaderInterface, surface: Option<String>) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         // Nodes wire different numbers of inputs into one shader, so every input is declared.
         #[cfg(not(target_arch = "wasm32"))]
-        let reads_time = super::wgsl_compile::reads_time(&interface.assemble(&source, MAX_INPUTS));
+        let reads_time = surface.is_some()
+            || super::wgsl_compile::reads_time(&interface.assemble(&source, MAX_INPUTS));
         #[cfg(target_arch = "wasm32")]
         let reads_time = true;
         Arc::new(Self {
@@ -238,7 +242,36 @@ impl SharedShader {
             source,
             interface: Arc::new(interface),
             reads_time,
+            surface: surface.map(Into::into),
         })
+    }
+
+    /// Loads `source` as a material_3d's surface shader, or a `wgsl_shader`'s compute shader.
+    fn load(source: &str, surface: bool) -> Result<Arc<Self>, String> {
+        let (interface, module) = match surface {
+            #[cfg(feature = "3d")]
+            true => crate::node::scene::surface_shader::load(source)
+                .map(|(interface, module)| (interface, Some(module)))?,
+            _ => (ShaderInterface::load(source)?, None),
+        };
+        Ok(Self::new(source.into(), interface, module))
+    }
+
+    /// The module a surface shader draws with, which starts with the author's source, renamed.
+    #[cfg(feature = "3d")]
+    pub(crate) fn surface_module(&self) -> &Arc<str> {
+        self.surface.as_ref().expect("a surface shader")
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn interface(&self) -> &ShaderInterface {
+        &self.interface
+    }
+
+    /// Unique in the process.
+    #[cfg(feature = "3d")]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -248,9 +281,89 @@ pub(crate) type ShaderTable = BTreeMap<String, Arc<SharedShader>>;
 /// The composition's checked shaders by their exact source.
 pub(crate) type ShaderSources = HashMap<Arc<str>, Arc<SharedShader>>;
 
+/// A node naming a shader in its `shader` param: a `wgsl_shader`, or a material_3d whose shader is
+/// a surface shader.
+struct ShaderUser<'a> {
+    id: NodeId,
+    shader: &'a Deferred<String>,
+    uniforms: &'a Deferred<ShaderUniforms>,
+    shared: &'a mut Option<Arc<SharedShader>>,
+    surface: bool,
+}
+
+impl<'a> ShaderUser<'a> {
+    fn is_one(node: &NodeKind) -> bool {
+        match node {
+            NodeKind::WgslShader(_) => true,
+            #[cfg(feature = "3d")]
+            NodeKind::Material3d(_) => true,
+            _ => false,
+        }
+    }
+
+    fn of(node: &'a mut NodeKind) -> Option<Self> {
+        match node {
+            NodeKind::WgslShader(node) => Some(Self {
+                id: node.id,
+                shader: &node.params.shader,
+                uniforms: &node.params.uniforms,
+                shared: &mut node.shared,
+                surface: false,
+            }),
+            #[cfg(feature = "3d")]
+            NodeKind::Material3d(node) => Some(Self {
+                id: node.id,
+                shader: &node.params.shader,
+                uniforms: &node.params.uniforms,
+                shared: &mut node.shared,
+                surface: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What the node's literal `shader` reads: the `shaders` entry it names, or its source, which
+    /// a `wgsl_shader` without one fills with the default shader. `None` for an expression, and a
+    /// material_3d without a shader.
+    fn literal(&self) -> Option<Result<&'a str, &'a str>> {
+        let Deferred::Value(literal) = self.shader else {
+            return None;
+        };
+        if let Some(name) = literal.strip_prefix(SHADER_PREFIX) {
+            return Some(Ok(name));
+        }
+        match self.surface {
+            true if literal.trim().is_empty() => None,
+            true => Some(Err(literal)),
+            false => Some(Err(source_or_default(literal))),
+        }
+    }
+}
+
+/// Whether a `shaders` entry is a material_3d's surface shader rather than a `wgsl_shader`'s:
+/// it defines `surface` and no `cs_main`, in a build with 3D.
+fn is_surface_source(source: &str) -> bool {
+    if !cfg!(feature = "3d") {
+        return false;
+    }
+    let stripped = strip_comments(source);
+    let tokens = tokenize(&stripped);
+    let defines = |name: &str| tokens.windows(2).any(|pair| pair == ["fn", name]);
+    defines("surface") && !defines("cs_main")
+}
+
+/// What kind of shader a node of `surface`'s kind needs, for an error naming a `shaders` entry of
+/// the other kind.
+fn shader_kind(surface: bool) -> &'static str {
+    match surface {
+        true => "a material_3d's surface shader, which defines `fn surface`",
+        false => "a wgsl_shader's compute shader, which defines `cs_main`",
+    }
+}
+
 /// Checks the composition's `shaders` and every distinct literal `shader` source once each, and
-/// gives each `wgsl_shader` with a literal `shader` the shader it stands for. A broken shader is
-/// one error, which lists the nodes using it.
+/// gives each `wgsl_shader` and material_3d with a literal `shader` the shader it stands for. A
+/// broken shader is one error, which lists the nodes using it.
 pub(crate) fn resolve_shaders(
     parts: &mut CompositionBuilder,
 ) -> Result<(ShaderTable, ShaderSources), Vec<LumenError>> {
@@ -261,6 +374,8 @@ pub(crate) fn resolve_shaders(
         ..
     } = parts;
     let mut errors = Vec::new();
+    // Every entry by name, and the compute shaders an expression may pick among them.
+    let mut entries: BTreeMap<&str, Arc<SharedShader>> = BTreeMap::new();
     let mut table = ShaderTable::new();
     // The error of each broken entry, and the nodes naming it.
     let mut broken: BTreeMap<&str, (String, Vec<At>)> = BTreeMap::new();
@@ -272,12 +387,13 @@ pub(crate) fn resolve_shaders(
             ));
             continue;
         }
-        match ShaderInterface::load(source) {
-            Ok(interface) => {
-                table.insert(
-                    name.clone(),
-                    SharedShader::new(source.as_str().into(), interface),
-                );
+        let surface = is_surface_source(source);
+        match SharedShader::load(source, surface) {
+            Ok(shared) => {
+                if !surface {
+                    table.insert(name.clone(), shared.clone());
+                }
+                entries.insert(name, shared);
             }
             Err(details) => {
                 broken.insert(name, (details, Vec::new()));
@@ -285,8 +401,8 @@ pub(crate) fn resolve_shaders(
         }
     }
 
-    // Each distinct inline source, or the index of its error in `broken_inline`.
-    let mut inline: HashMap<Arc<str>, Result<Arc<SharedShader>, usize>> = HashMap::new();
+    // Each distinct inline source of each kind, or the index of its error in `broken_inline`.
+    let mut inline: HashMap<(bool, Arc<str>), Result<Arc<SharedShader>, usize>> = HashMap::new();
     let mut broken_inline: Vec<(String, Vec<At>)> = Vec::new();
     let graphs = std::iter::once((None, &mut scene.graph)).chain(
         compositions
@@ -297,56 +413,71 @@ pub(crate) fn resolve_shaders(
         let mut ids: Vec<(Option<usize>, NodeId)> = graph
             .nodes
             .iter()
-            .filter(|(_, node)| matches!(node, NodeKind::WgslShader(_)))
+            .filter(|(_, node)| ShaderUser::is_one(node))
             .map(|(&id, _)| (graph.position(id), id))
             .collect();
         ids.sort_unstable();
         for (_, id) in ids {
-            let Some(NodeKind::WgslShader(node)) = graph.nodes.get_mut(&id) else {
+            let Some(user) = graph.nodes.get_mut(&id).and_then(ShaderUser::of) else {
                 continue;
             };
-            node.shared = None;
-            let Deferred::Value(literal) = &node.params.shader else {
-                continue;
-            };
+            *user.shared = None;
             let at = At::param(id, "shader").in_template(template);
-            if let Some(name) = literal.strip_prefix(SHADER_PREFIX) {
-                if let Some(shared) = table.get(name) {
-                    node.shared = Some(shared.clone());
-                    check_literal_uniforms(node, template, &mut errors);
-                } else if let Some((_, users)) = broken.get_mut(name) {
-                    users.push(at);
-                } else {
-                    errors.push(
-                        DocumentError::InvalidParam {
-                            at,
-                            details: format!("shader: no shader named `{name}` in `shaders`"),
-                        }
-                        .into(),
-                    );
-                }
-                continue;
-            }
-            let source = source_or_default(literal);
-            match inline.get(source) {
-                Some(Ok(shared)) => {
-                    node.shared = Some(shared.clone());
-                    check_literal_uniforms(node, template, &mut errors);
-                }
-                Some(Err(index)) => broken_inline[*index].1.push(at),
-                None => match ShaderInterface::load(source) {
-                    Ok(interface) => {
-                        let shared = SharedShader::new(source.into(), interface);
-                        inline.insert(shared.source.clone(), Ok(shared.clone()));
-                        node.shared = Some(shared);
-                        check_literal_uniforms(node, template, &mut errors);
+            let shared = match user.literal() {
+                None => continue,
+                Some(Ok(name)) => match entries.get(name) {
+                    Some(shared) if shared.surface.is_some() == user.surface => shared.clone(),
+                    Some(_) => {
+                        errors.push(
+                            DocumentError::InvalidParam {
+                                at,
+                                details: format!(
+                                    "shader: `shaders.{name}` is not {}",
+                                    shader_kind(user.surface)
+                                ),
+                            }
+                            .into(),
+                        );
+                        continue;
                     }
-                    Err(details) => {
-                        inline.insert(source.into(), Err(broken_inline.len()));
-                        broken_inline.push((details, vec![at]));
+                    None => {
+                        if let Some((_, users)) = broken.get_mut(name) {
+                            users.push(at);
+                        } else {
+                            errors.push(
+                                DocumentError::InvalidParam {
+                                    at,
+                                    details: format!(
+                                        "shader: no shader named `{name}` in `shaders`"
+                                    ),
+                                }
+                                .into(),
+                            );
+                        }
+                        continue;
                     }
                 },
-            }
+                Some(Err(source)) => match inline.get(&(user.surface, source.into())) {
+                    Some(Ok(shared)) => shared.clone(),
+                    Some(Err(index)) => {
+                        broken_inline[*index].1.push(at);
+                        continue;
+                    }
+                    None => match SharedShader::load(source, user.surface) {
+                        Ok(shared) => {
+                            inline.insert((user.surface, source.into()), Ok(shared.clone()));
+                            shared
+                        }
+                        Err(details) => {
+                            inline.insert((user.surface, source.into()), Err(broken_inline.len()));
+                            broken_inline.push((details, vec![at]));
+                            continue;
+                        }
+                    },
+                },
+            };
+            check_literal_uniforms(&user, &shared, template, &mut errors);
+            *user.shared = Some(shared);
         }
     }
 
@@ -368,8 +499,8 @@ pub(crate) fn resolve_shaders(
                 .entry(shared.source.clone())
                 .or_insert_with(|| shared.clone());
         }
-        for (source, shared) in inline {
-            if let Ok(shared) = shared {
+        for ((surface, source), shared) in inline {
+            if let (false, Ok(shared)) = (surface, shared) {
                 sources.entry(source).or_insert(shared);
             }
         }
@@ -478,21 +609,26 @@ fn inline_shader_error(details: &str, users: &[At]) -> LumenError {
     .into()
 }
 
-/// Checks the uniform values of a node whose shader is known against the shader's struct, each
-/// failure located at its `uniforms.<field>`.
-fn check_literal_uniforms(node: &WgslShader, template: Option<&str>, errors: &mut Vec<LumenError>) {
-    let (Some(shared), Deferred::Value(uniforms)) = (&node.shared, &node.params.uniforms) else {
+/// Checks the literal uniform values of `user`, whose shader is `shared`, against the shader's
+/// struct, each failure located at its `uniforms.<field>`.
+fn check_literal_uniforms(
+    user: &ShaderUser<'_>,
+    shared: &SharedShader,
+    template: Option<&str>,
+    errors: &mut Vec<LumenError>,
+) {
+    let Deferred::Value(uniforms) = user.uniforms else {
         return;
     };
     for (name, value) in &uniforms.0 {
-        if let Err(error) = shared.interface.check_uniform(node.id, name, value) {
+        if let Err(error) = shared.interface.check_uniform(user.id, name, value) {
             let details = match error {
                 LumenError::Render(RenderError::NodeEvaluation { details, .. }) => details,
                 error => error.to_string(),
             };
             errors.push(
                 DocumentError::InvalidParam {
-                    at: At::param(node.id, format!("uniforms.{name}")).in_template(template),
+                    at: At::param(user.id, format!("uniforms.{name}")).in_template(template),
                     details,
                 }
                 .into(),
@@ -620,7 +756,9 @@ impl UniformField {
 
 /// What the user's shader declares: the bindings it claims and its uniform struct layout.
 #[derive(Debug, Clone)]
-struct ShaderInterface {
+pub(crate) struct ShaderInterface {
+    /// The kind of node the shader is for, which uniform errors name.
+    kind: &'static str,
     declares_input0: bool,
     declares_output: bool,
     struct_name: Option<String>,
@@ -688,6 +826,7 @@ impl ShaderInterface {
             .filter(|&index| tokens[index..].starts_with(&["var", "<", "uniform", ">"]))
             .map(|index| &tokens[index + 4..]);
         let mut interface = Self {
+            kind: WgslShader::KIND,
             declares_input0: bindings.contains(&0),
             declares_output: bindings.contains(&OUTPUT_BINDING),
             struct_name: None,
@@ -711,12 +850,42 @@ impl ShaderInterface {
         if struct_name.is_empty() {
             return Err("malformed `var<uniform>` declaration".to_string());
         }
-        let body = struct_body(&tokens, &struct_name).ok_or_else(|| {
-            format!(
+        if struct_body(&tokens, &struct_name).is_none() {
+            return Err(format!(
                 "the `var<uniform>` type `{struct_name}` must be a struct declared in the shader"
-            )
-        })?;
+            ));
+        }
+        interface.set_uniforms(&tokens, struct_name)?;
+        Ok(interface)
+    }
 
+    /// The interface of a shader for a node of `kind` that declares no bindings, and whose
+    /// uniforms are the struct `struct_name`, if any, that `tokens`, a comment-free shader's,
+    /// declare.
+    #[cfg(feature = "3d")]
+    pub(crate) fn with_uniforms(
+        kind: &'static str,
+        tokens: &[&str],
+        struct_name: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut interface = Self {
+            kind,
+            declares_input0: false,
+            declares_output: false,
+            struct_name: None,
+            fields: Vec::new(),
+            uniform_size: 16,
+        };
+        if let Some(struct_name) = struct_name {
+            interface.set_uniforms(tokens, struct_name.to_string())?;
+        }
+        Ok(interface)
+    }
+
+    /// Lays out the uniform struct `struct_name`, which `tokens` declare, with WGSL's uniform
+    /// rules.
+    fn set_uniforms(&mut self, tokens: &[&str], struct_name: String) -> Result<(), String> {
+        let body = struct_body(tokens, &struct_name).expect("a declared struct");
         let mut end = 0usize;
         for member in split_members(body) {
             let (name, ty) = match member {
@@ -742,7 +911,7 @@ impl ShaderInterface {
             };
             let offset = end.div_ceil(align).saturating_mul(align);
             end = offset.saturating_add(size);
-            interface.fields.push(UniformField {
+            self.fields.push(UniformField {
                 name: name.to_string(),
                 scalar,
                 lanes,
@@ -750,12 +919,12 @@ impl ShaderInterface {
                 offset,
             });
         }
-        interface.uniform_size = end.div_ceil(16).saturating_mul(16).max(16);
-        interface.struct_name = Some(struct_name);
-        Ok(interface)
+        self.uniform_size = end.div_ceil(16).saturating_mul(16).max(16);
+        self.struct_name = Some(struct_name);
+        Ok(())
     }
 
-    fn check_uniform_size(&self, max_size: u64) -> Result<(), String> {
+    pub(crate) fn check_uniform_size(&self, max_size: u64) -> Result<(), String> {
         match &self.struct_name {
             Some(name) if self.uniform_size as u64 > max_size => Err(format!(
                 "`{name}` is {} bytes; uniform buffers are limited to {max_size} bytes",
@@ -785,7 +954,7 @@ impl ShaderInterface {
         shader
     }
 
-    fn uniform_bytes(
+    pub(crate) fn uniform_bytes(
         &self,
         node_id: NodeId,
         uniforms: &ShaderUniforms,
@@ -795,9 +964,10 @@ impl ShaderInterface {
         let mut bytes = vec![0; self.uniform_size];
         for (name, value) in &uniforms.0 {
             let field = self.field(node_id, name)?;
-            for (lane, value) in uniform_components(node_id, field, value, Some(ctx), space)?
-                .into_iter()
-                .enumerate()
+            for (lane, value) in
+                uniform_components((node_id, self.kind), field, value, Some(ctx), space)?
+                    .into_iter()
+                    .enumerate()
             {
                 let raw = match field.scalar {
                     Scalar::F32 => (value as f32).to_le_bytes(),
@@ -813,14 +983,14 @@ impl ShaderInterface {
 
     /// Checks what uniform `name`'s value fixes whatever the frame: that it names a field, and that
     /// what isn't an expression fits it.
-    fn check_uniform(
+    pub(crate) fn check_uniform(
         &self,
         node_id: NodeId,
         name: &str,
         value: &ShaderUniformValue,
     ) -> crate::Result<()> {
         uniform_components(
-            node_id,
+            (node_id, self.kind),
             self.field(node_id, name)?,
             value,
             None,
@@ -845,7 +1015,12 @@ impl ShaderInterface {
                     ),
                     None => "the shader declares no `var<uniform>`".to_string(),
                 };
-                shader_error(node_id, format!("uniforms.{name}: {details}"))
+                RenderError::evaluating_kind(
+                    node_id,
+                    self.kind,
+                    format!("uniforms.{name}: {details}"),
+                )
+                .into()
             })
     }
 }
@@ -856,14 +1031,14 @@ impl ShaderInterface {
 /// and a vector's expression components count as zero, which fits every field. Colours are given in
 /// the working space of `space`.
 fn uniform_components(
-    node_id: NodeId,
+    node: (NodeId, &'static str),
     field: &UniformField,
     value: &ShaderUniformValue,
     ctx: Option<&ExpressionContext<'_>>,
     space: BlendSpace,
 ) -> crate::Result<Vec<f64>> {
     let slot = |index| Slot {
-        node_id,
+        node,
         field,
         index,
         space,
@@ -919,7 +1094,7 @@ fn uniform_components(
 
 /// A field, or one element of an array field, that a value is resolved for.
 struct Slot<'a> {
-    node_id: NodeId,
+    node: (NodeId, &'static str),
     field: &'a UniformField,
     index: Option<usize>,
     space: BlendSpace,
@@ -934,7 +1109,8 @@ impl Slot<'_> {
     }
 
     fn invalid(&self, details: String) -> LumenError {
-        shader_error(self.node_id, format!("{}: {details}", self.path()))
+        let (node_id, kind) = self.node;
+        RenderError::evaluating_kind(node_id, kind, format!("{}: {details}", self.path())).into()
     }
 
     fn colour_field(&self) -> crate::Result<()> {
@@ -966,7 +1142,7 @@ impl Slot<'_> {
         Ok(
             match expr
                 .evaluate(ctx)
-                .map_err(|error| error.located(self.node_id, &self.path()))?
+                .map_err(|error| error.located(self.node.0, &self.path()))?
             {
                 ExpressionValue::Vec2((x, y)) => vec![x, y],
                 ExpressionValue::Vec3(vector) => vector.to_vec(),
@@ -1002,7 +1178,7 @@ impl Slot<'_> {
                     Deferred::Expr(expr) => match ctx {
                         Some(ctx) => self.number(
                             expr.evaluate(ctx)
-                                .map_err(|error| error.located(self.node_id, &self.path()))?,
+                                .map_err(|error| error.located(self.node.0, &self.path()))?,
                         ),
                         None => Ok(0.0),
                     },
@@ -1145,7 +1321,7 @@ fn parse_type(ty: &str) -> Option<(Scalar, usize)> {
 
 /// Splits comment-free WGSL into words (identifiers and literals) and single punctuation
 /// characters, so declarations match regardless of whitespace.
-fn tokenize(source: &str) -> Vec<&str> {
+pub(crate) fn tokenize(source: &str) -> Vec<&str> {
     let is_word = |char: char| char.is_alphanumeric() || char == '_';
     let mut tokens = Vec::new();
     let mut chars = source.char_indices().peekable();
@@ -1244,7 +1420,7 @@ fn check_workgroup_sizes(tokens: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn struct_body<'a>(tokens: &'a [&'a str], name: &str) -> Option<&'a [&'a str]> {
+pub(crate) fn struct_body<'a>(tokens: &'a [&'a str], name: &str) -> Option<&'a [&'a str]> {
     let start =
         (0..tokens.len()).find(|&index| tokens[index..].starts_with(&["struct", name, "{"]))? + 3;
     let len = tokens[start..].iter().position(|&token| token == "}")?;
@@ -1271,15 +1447,16 @@ fn is_blank(char: char) -> bool {
 }
 
 /// The characters WGSL ends a line, and so a `//` comment, at.
-fn is_line_break(char: char) -> bool {
+pub(crate) fn is_line_break(char: char) -> bool {
     matches!(
         char,
         '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
 }
 
-/// Replaces `//` and (nested) `/* */` comments with a space each.
-fn strip_comments(source: &str) -> String {
+/// Replaces `//` and (nested) `/* */` comments with a space each, keeping the line breaks of block
+/// comments so that lines keep their numbers.
+pub(crate) fn strip_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut chars = source.chars().peekable();
     let mut depth = 0;
@@ -1301,6 +1478,7 @@ fn strip_comments(source: &str) -> String {
                 out.push(' ');
                 while chars.next_if(|&char| !is_line_break(char)).is_some() {}
             }
+            _ if depth > 0 && is_line_break(char) => out.push(char),
             _ if depth > 0 => {}
             _ => out.push(char),
         }

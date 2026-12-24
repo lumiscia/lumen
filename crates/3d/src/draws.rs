@@ -27,6 +27,8 @@ pub struct DrawKey<M, T> {
     pub raster_maps: RasterMaps<T>,
     /// Drawn by a program with the sheen's shading, which other surfaces skip.
     pub sheen: bool,
+    /// The surface shader whose programs draw the objects, as [`crate::Surface::shader`] names it.
+    pub shader: Option<u32>,
 }
 
 impl<M: Copy, T: Copy> DrawKey<M, T> {
@@ -44,6 +46,7 @@ impl<M: Copy, T: Copy> DrawKey<M, T> {
             maps: object.surface.maps,
             raster_maps: object.surface.raster_maps,
             sheen: object.surface.has_sheen(),
+            shader: object.surface.shader,
         }
     }
 }
@@ -218,6 +221,7 @@ mod tests {
             part: None,
             instanced: None,
             matte: None,
+            copy: None,
         }
     }
 

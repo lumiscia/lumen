@@ -355,13 +355,21 @@ fn normal_output_is_the_normal_a_normal_map_tilts_the_surface_to() {
         true => [218, 128, 218, 255],
         false => [128, 218, 218, 255],
     });
+    // Above them, a shape whose surface shader leans it up.
+    let up_shader = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.normal = vec3<f32>(0.0, 0.7071, 0.7071);
+    return out;
+}";
     let nodes = vec![
         model(1, json!({ "source": "card.glb" })),
         ortho(2, json!({})),
         plate(4),
         material(5, json!({})),
         with_material(facing(6, [0.0, -1.4, 0.0], [1.2, 1.2], json!({})), 5),
-        merge(3, &[1, 2, 6], json!({})),
+        material(7, json!({ "shader": up_shader })),
+        with_material(facing(8, [0.0, 1.4, 0.0], [1.2, 1.2], json!({})), 7),
+        merge(3, &[1, 2, 6, 8], json!({})),
     ];
     let mut scene = output(json!({ "output": "normal" }), nodes);
     scene = scene.connect([json!({ "from_node": 4, "to_node": 5, "to_port": "normal_map" })]);
@@ -373,6 +381,7 @@ fn normal_output_is_the_normal_a_normal_map_tilts_the_surface_to() {
         ((46, 32), right),
         ((26, 54), right),
         ((38, 54), up),
+        ((32, 10), up),
     ] {
         let pixel = normals.pixel(x, y);
         assert!(

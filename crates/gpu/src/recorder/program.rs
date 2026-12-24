@@ -85,11 +85,13 @@ enum PendingSource {
         layout: &'static [LayoutEntry],
         kind: PendingKind,
     },
-    /// A user's shader from runtime source, with the caller's tag for its errors.
+    /// A user's shader from runtime source, with the caller's tag for its errors. Render
+    /// programs of one source share its module, found by `hash`.
     Dynamic {
         source: String,
-        entry: &'static str,
+        hash: u64,
         layout: Box<[LayoutEntry]>,
+        kind: PendingKind,
         tag: u64,
     },
 }
@@ -134,6 +136,8 @@ pub(super) struct ProgramEntry {
     pub(super) program: RuntimeProgram,
     last_used: u64,
     pub(super) dynamic: bool,
+    /// The hash of the runtime source a dynamic render program's module was compiled from.
+    module: Option<u64>,
 }
 
 /// Values of pipeline-overridable constants by name. A program is built with those its shader
@@ -318,11 +322,36 @@ impl Recorder {
                 .map(|&(shader, _)| shader)
                 .zip(compiled)
                 .collect();
+        // And each runtime source that render programs are queued from, once.
+        let mut needed_sources: Vec<(u64, &str, &str)> = Vec::new();
+        let mut seen_sources = foldhash::HashSet::default();
+        for item in pending {
+            if let PendingSource::Dynamic {
+                source,
+                hash,
+                kind: PendingKind::Render { .. },
+                ..
+            } = &item.source
+                && !self.dynamic_modules.contains_key(hash)
+                && seen_sources.insert(*hash)
+            {
+                needed_sources.push((*hash, source.as_str(), item.label.as_str()));
+            }
+        }
+        let compiled = run_parallel(&needed_sources, |&(_, source, label)| {
+            Self::user_module(device, label, source)
+        });
+        let new_sources: foldhash::HashMap<u64, Result<wgpu::ShaderModule>> = needed_sources
+            .iter()
+            .map(|&(hash, ..)| hash)
+            .zip(compiled)
+            .collect();
 
         // Pass 2: compile every queued pipeline in parallel, a user's shader whole on its own
         // stack.
         let cache = self.pipeline_cache();
         let static_shaders = &self.static_shaders;
+        let dynamic_modules = &self.dynamic_modules;
         let built = run_parallel(pending, |item| match &item.source {
             PendingSource::Static {
                 shader,
@@ -367,17 +396,42 @@ impl Recorder {
             }
             PendingSource::Dynamic {
                 source,
-                entry,
+                hash,
                 layout,
+                kind,
                 ..
-            } => Self::build_user_compute_pipeline(
-                device,
-                &item.label,
-                source,
-                entry,
-                layout,
-                &item.constants,
-            ),
+            } => match *kind {
+                PendingKind::Compute { entry } => Self::build_user_compute_pipeline(
+                    device,
+                    &item.label,
+                    source,
+                    entry,
+                    layout,
+                    &item.constants,
+                ),
+                PendingKind::Render {
+                    vertex,
+                    fragment,
+                    target,
+                } => {
+                    let module = match new_sources.get(hash) {
+                        Some(Ok(module)) => module,
+                        Some(Err(error)) => return Err(error.clone()),
+                        None => dynamic_modules
+                            .get(hash)
+                            .expect("compiled runtime shader module"),
+                    };
+                    Self::build_user_render_pipeline(
+                        device,
+                        &item.label,
+                        module,
+                        (vertex, fragment),
+                        layout,
+                        target,
+                        &item.constants,
+                    )
+                }
+            },
         });
 
         let mut failure = None;
@@ -385,21 +439,24 @@ impl Recorder {
         for (item, outcome) in pending.iter().zip(built) {
             match outcome {
                 Ok(program) => {
-                    let dynamic = match item.source {
+                    let (dynamic, module) = match &item.source {
                         PendingSource::Static { shader, .. } => {
-                            used_modules.insert(shader);
-                            false
+                            used_modules.insert(*shader);
+                            (false, None)
                         }
-                        PendingSource::Dynamic { .. } => {
-                            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS - 1);
-                            self.stats.shader_modules_created += 1;
-                            true
-                        }
+                        PendingSource::Dynamic { hash, kind, .. } => match kind {
+                            PendingKind::Compute { .. } => {
+                                self.stats.shader_modules_created += 1;
+                                (true, None)
+                            }
+                            PendingKind::Render { .. } => (true, Some(*hash)),
+                        },
                     };
                     self.programs[item.id.0 as usize] = Some(ProgramSlot::Ready(ProgramEntry {
                         program,
                         last_used: self.frame,
                         dynamic,
+                        module,
                     }));
                     self.stats.programs_created += 1;
                 }
@@ -416,6 +473,23 @@ impl Recorder {
             }
         }
         // A module is kept for the programs built from it, and left to compile again otherwise.
+        for (hash, module) in new_sources {
+            if let Ok(module) = module
+                && self.programs.iter().flatten().any(
+                    |slot| matches!(slot, ProgramSlot::Ready(entry) if entry.module == Some(hash)),
+                )
+            {
+                self.dynamic_modules.insert(hash, module);
+                self.stats.shader_modules_created += 1;
+            }
+        }
+        // Once what was built is in, so it keeps the modules it is built from.
+        if pending
+            .iter()
+            .any(|item| matches!(item.source, PendingSource::Dynamic { .. }))
+        {
+            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS);
+        }
         for (shader, module) in new_modules {
             if let Ok(module) = module
                 && used_modules.contains(shader)
@@ -523,6 +597,33 @@ impl Recorder {
         constants: &[(&str, f64)],
     ) -> Result<RuntimeProgram> {
         let scope = ValidationScope::push(device);
+        let built = Self::create_render_pipeline(
+            device,
+            cache,
+            label,
+            module,
+            (vertex, fragment),
+            layout,
+            target,
+            constants,
+        );
+        scope.finish().map(|()| built)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a render pipeline's parts, compiled together"
+    )]
+    fn create_render_pipeline(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        label: &str,
+        module: &wgpu::ShaderModule,
+        (vertex, fragment): (&str, &str),
+        layout: &[LayoutEntry],
+        target: RenderTargetSpec,
+        constants: &[(&str, f64)],
+    ) -> RuntimeProgram {
         let color_target = target.format.map(|format| wgpu::ColorTargetState {
             format,
             // Replacing is the same as not blending, which unblendable formats need.
@@ -575,9 +676,7 @@ impl Recorder {
             multiview_mask: None,
             cache,
         });
-        scope
-            .finish()
-            .map(|()| RuntimeProgram::Render(pipeline, group))
+        RuntimeProgram::Render(pipeline, group)
     }
 
     /// Reserves a slot for a program compiled at [`Self::finish_program_batch`], found by `key`
@@ -700,8 +799,9 @@ impl Recorder {
                 constants,
                 PendingSource::Dynamic {
                     source,
-                    entry,
+                    hash: source_hash,
                     layout: layout.into(),
+                    kind: PendingKind::Compute { entry },
                     tag,
                 },
             ));
@@ -715,7 +815,142 @@ impl Recorder {
             &constants,
         )?;
         self.stats.shader_modules_created += 1;
-        Ok(self.insert_program(key, built, true))
+        Ok(self.insert_program(key, built, true, None))
+    }
+
+    /// A render program built from a shader source only known at runtime, cached by
+    /// `source_hash`, the identity of `shader`, with its entry points, `layout`, `target` and
+    /// `variant`. The programs of one source share its module. In a batch it compiles with the
+    /// rest, and a failure reports `tag`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a render program's parts, cached together"
+    )]
+    pub fn dynamic_render_program_tagged(
+        &mut self,
+        label: &str,
+        source_hash: u64,
+        shader: impl FnOnce() -> String,
+        (vertex, fragment): (&'static str, &'static str),
+        layout: &'static [LayoutEntry],
+        target: RenderTargetSpec,
+        variant: u64,
+        tag: u64,
+    ) -> Result<ProgramRef> {
+        let key = ProgramKey {
+            shader: (0, source_hash),
+            entry: fragment,
+            layout: (layout.as_ptr() as usize, layout.len()),
+            render: Some((vertex, variant, target)),
+            overrides: self.overrides_key(),
+        };
+        if let Some(&program) = self.program_keys.get(&key) {
+            self.pin_program(program);
+            return Ok(program);
+        }
+        if target.extra_targets as usize > MAX_EXTRA_TARGETS {
+            return Err(FrameError::Misuse(format!(
+                "render program `{label}` asks for {} colour targets beside its first",
+                target.extra_targets
+            )));
+        }
+        let kind = PendingKind::Render {
+            vertex,
+            fragment,
+            target,
+        };
+        let source = shader();
+        let constants = self.declared_overrides(&source);
+        if self.batching_programs {
+            return Ok(self.queue_program(
+                key,
+                label,
+                constants,
+                PendingSource::Dynamic {
+                    source,
+                    hash: source_hash,
+                    layout: layout.into(),
+                    kind,
+                    tag,
+                },
+            ));
+        }
+        let module = match self.dynamic_modules.get(&source_hash) {
+            Some(module) => module.clone(),
+            None => {
+                let module = Self::user_module(&self.device, label, &source)?;
+                self.stats.shader_modules_created += 1;
+                self.dynamic_modules.insert(source_hash, module.clone());
+                module
+            }
+        };
+        let built = Self::build_user_render_pipeline(
+            &self.device,
+            label,
+            &module,
+            (vertex, fragment),
+            layout,
+            target,
+            &constants,
+        );
+        let built = match built {
+            Ok(built) => built,
+            Err(error) => {
+                self.forget_unused_modules();
+                return Err(error);
+            }
+        };
+        Ok(self.insert_program(key, built, true, Some(source_hash)))
+    }
+
+    /// Compiles a user's shader module from runtime source on a stack deep enough for the
+    /// compiler, in an error scope of that thread's own.
+    fn user_module(device: &wgpu::Device, label: &str, source: &str) -> Result<wgpu::ShaderModule> {
+        crate::on_shader_compile_stack(|| {
+            let scope = ValidationScope::push_for_user_shader(device);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+            });
+            scope.finish().map(|()| module)
+        })
+        .map_err(|error| {
+            FrameError::Device(format!("could not start compiling the shader: {error}"))
+        })?
+    }
+
+    /// Builds a render pipeline of a user's shader `module` on a stack deep enough for the
+    /// compiler, in an error scope of that thread's own, and never with the pipeline cache.
+    fn build_user_render_pipeline(
+        device: &wgpu::Device,
+        label: &str,
+        module: &wgpu::ShaderModule,
+        entries: (&str, &str),
+        layout: &[LayoutEntry],
+        target: RenderTargetSpec,
+        constants: &[(&str, f64)],
+    ) -> Result<RuntimeProgram> {
+        crate::on_shader_compile_stack(|| {
+            let scope = ValidationScope::push_for_user_shader(device);
+            let built = Self::create_render_pipeline(
+                device, None, label, module, entries, layout, target, constants,
+            );
+            scope.finish().map(|()| built)
+        })
+        .map_err(|error| {
+            FrameError::Device(format!("could not start compiling the shader: {error}"))
+        })?
+    }
+
+    /// Drops the modules of runtime sources no program is built from any more.
+    fn forget_unused_modules(&mut self) {
+        let programs = &self.programs;
+        self.dynamic_modules.retain(|&hash, _| {
+            programs
+                .iter()
+                .flatten()
+                .any(|slot| matches!(slot, ProgramSlot::Ready(entry) if entry.module == Some(hash)))
+        });
     }
 
     fn static_compute(
@@ -763,7 +998,7 @@ impl Recorder {
             layout,
             &constants,
         )?;
-        let program = self.insert_program(key, built, false);
+        let program = self.insert_program(key, built, false, None);
         self.stats.shader_modules_created += u64::from(created);
         self.share_program(shader, module, parts, program);
         Ok(program)
@@ -864,7 +1099,7 @@ impl Recorder {
             target,
             &constants,
         )?;
-        let program = self.insert_program(key, built, false);
+        let program = self.insert_program(key, built, false, None);
         self.stats.shader_modules_created += u64::from(created);
         self.share_program(shader, module, parts, program);
         Ok(program)
@@ -973,23 +1208,27 @@ impl Recorder {
         }
     }
 
+    /// Adds `program`, built from the runtime module of source `module` if any, and then evicts
+    /// the oldest runtime programs past the limit.
     fn insert_program(
         &mut self,
         key: ProgramKey,
         program: RuntimeProgram,
         dynamic: bool,
+        module: Option<u64>,
     ) -> ProgramRef {
         self.stats.programs_created += 1;
-        if dynamic {
-            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS - 1);
-        }
         let entry = ProgramEntry {
             program,
             last_used: self.frame,
             dynamic,
+            module,
         };
         let id = self.allocate_program_slot(ProgramSlot::Ready(entry));
         self.program_keys.insert(key, id);
+        if dynamic {
+            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS);
+        }
         id
     }
 
@@ -1016,13 +1255,14 @@ impl Recorder {
                 .min_by_key(|(_, program)| program.last_used)
                 .map(|(slot, _)| ProgramRef(slot as u32));
             let Some(oldest) = oldest else {
-                return;
+                break;
             };
             self.programs[oldest.0 as usize] = None;
             self.program_keys.retain(|_, program| *program != oldest);
             self.purge_group_keys(|key| key.program == oldest);
             dynamic -= 1;
         }
+        self.forget_unused_modules();
     }
 
     pub(super) fn pin_program(&mut self, program: ProgramRef) {

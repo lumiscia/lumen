@@ -3109,7 +3109,7 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
 /**
  * How a surface responds to light, for the 3D objects it is wired into through their `material`
  * input. One `material_3d` can be wired to any number of objects, which then share its params,
- * so changing it changes them all. Every param but `alpha_mode` takes an expression.
+ * so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
  * Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
  * an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
  * `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through
@@ -3201,6 +3201,17 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
      */
     readonly sampling?: ExpressionValue<RasterSampling>;
     /**
+     * A WGSL surface shader, or `shader:<name>` for the composition's `shaders` entry of that
+     * name. It defines `fn surface(in: SurfaceInput, material: Surface) -> Surface`, which runs
+     * after the params, `texture` and maps are read and before the surface is lit, in every pass
+     * that draws the surface. It declares no bindings or entry points, may declare one
+     * `var<uniform>` of a struct it declares, and reads `lumen.time`, `lumen.frame` and
+     * `lumen.resolution`. Empty draws the material as it is. Unlike the other params it can't be
+     * an expression, and a `shadow_catcher` can't have one. A source is at most 262144 bytes
+     * (256 KiB).
+     */
+    readonly shader?: string;
+    /**
      * Shows nothing but the shadows falling on it, as transparent black that darkens what the
      * render is composited over by as much light as the shadows take away, times the colour's
      * alpha, the opacity and, on an image plane, its raster's alpha, whatever `unlit` says. It
@@ -3209,6 +3220,11 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
      * footage behind it.
      */
     readonly shadow_catcher?: ExpressionValue<boolean>;
+    /**
+     * The surface shader's uniform struct field values by name, as `wgsl_shader`'s `uniforms`
+     * takes them; unset fields are zero. Colours arrive in linear light.
+     */
+    readonly uniforms?: ShaderUniforms;
     /** Shows the base colour as is, ignoring lights. */
     readonly unlit?: ExpressionValue<boolean>;
     /**
@@ -5744,7 +5760,7 @@ export const nodeInputPorts = {
   /**
    * How a surface responds to light, for the 3D objects it is wired into through their `material`
    * input. One `material_3d` can be wired to any number of objects, which then share its params,
-   * so changing it changes them all. Every param but `alpha_mode` takes an expression.
+   * so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
    * Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
    * an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
    * `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through

@@ -22,8 +22,9 @@ use crate::{
     expr::{ExpressionContext, HeldCache},
     media::{MediaIdentity, MediaStore},
     node::{
-        Deferred, MediaValue, Node, NodeId, NodeKind, OutputPort, OutputRef, OutputSet,
+        Deferred, JsonNode, MediaValue, Node, NodeId, NodeKind, OutputPort, OutputRef, OutputSet,
         compositing::clip::Clip,
+        processing::wgsl_shader::WgslShader,
         source::text::{TextDraw, TextInstance},
     },
     scope::{FrameTime, Routed, Scope},
@@ -260,8 +261,11 @@ pub(crate) struct Programs<'a> {
     output_format: wgpu::TextureFormat,
     /// The outputs of the node building its programs that its graph reads.
     reads: OutputSet,
-    /// The node of each runtime shader asked for, by the tag its program was queued with.
-    shader_nodes: Vec<NodeId>,
+    /// The node of each runtime shader asked for, and its kind, by the tag its program was
+    /// queued with.
+    shader_nodes: Vec<(NodeId, &'static str)>,
+    /// The graph of the node building its programs.
+    graph: Option<&'a crate::graph::Graph>,
 }
 
 impl Programs<'_> {
@@ -325,9 +329,33 @@ impl Programs<'_> {
             .shaders
             .cached_shader(self.st.tick, key, inputs, build)?;
         let tag = self.shader_nodes.len() as u64;
-        self.shader_nodes.push(node);
+        self.shader_nodes.push((node, WgslShader::KIND));
         dynamic_program(self.rec, tag, node, label, &shader)?;
         Ok(shader)
+    }
+
+    /// Builds `program` from the surface shader `shader`'s module in place of its own, for
+    /// `node` of `kind`.
+    #[cfg(feature = "3d")]
+    pub(crate) fn dynamic_render(
+        &mut self,
+        (node, kind): (NodeId, &'static str),
+        program: &RenderProgram,
+        shader: &crate::node::processing::wgsl_shader::SharedShader,
+        target: lumen_gpu::RenderTargetSpec,
+    ) -> crate::Result<()> {
+        let tag = self.shader_nodes.len() as u64;
+        self.shader_nodes.push((node, kind));
+        dynamic_render_program(self.rec, tag, (node, kind), program, shader, target)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "3d")]
+impl<'a> Programs<'a> {
+    /// The graph of the node building its programs.
+    pub(crate) fn graph(&self) -> &'a crate::graph::Graph {
+        self.graph.expect("a node builds its programs in its graph")
     }
 }
 
@@ -366,22 +394,42 @@ fn dynamic_program(
         &shader.layout,
         tag,
     )
+    .map_err(|error| shader_error((node, WgslShader::KIND), &error))
+}
+
+/// [`RenderProgram`] `program` built from the surface shader `shader`'s module, the shader of
+/// `node` of `kind`.
+#[cfg(feature = "3d")]
+pub(crate) fn dynamic_render_program(
+    rec: &mut Recorder,
+    tag: u64,
+    node: (NodeId, &'static str),
+    program: &RenderProgram,
+    shader: &crate::node::processing::wgsl_shader::SharedShader,
+    target: lumen_gpu::RenderTargetSpec,
+) -> crate::Result<ProgramRef> {
+    rec.dynamic_render_program_tagged(
+        program.label,
+        shader.id(),
+        || shader.surface_module().to_string(),
+        (program.vertex, program.fragment),
+        program.layout,
+        target,
+        0,
+        tag,
+    )
     .map_err(|error| shader_error(node, &error))
 }
 
-fn shader_error(node: NodeId, error: &lumen_gpu::FrameError) -> LumenError {
-    RenderError::evaluating::<crate::node::processing::wgsl_shader::WgslShader>(
-        node,
-        error.to_string(),
-    )
-    .into()
+fn shader_error((node, kind): (NodeId, &'static str), error: &lumen_gpu::FrameError) -> LumenError {
+    RenderError::evaluating_kind(node, kind, error.to_string()).into()
 }
 
 /// The error for a program batch that failed: the shader's node's, placed in its template, for a
 /// runtime shader `locate` finds by its tag, and the recorder's otherwise.
 fn program_batch_error<'t>(
     error: lumen_gpu::ProgramError,
-    locate: impl FnOnce(u64) -> Option<(NodeId, Option<&'t str>)>,
+    locate: impl FnOnce(u64) -> Option<((NodeId, &'static str), Option<&'t str>)>,
 ) -> LumenError {
     match error.tag.and_then(locate) {
         Some((node, template)) => in_scene(shader_error(node, &error.error), template),
@@ -591,8 +639,9 @@ impl FrameGraph {
                     .finish_program_batch_tagged()
                     .map_err(|error| {
                         program_batch_error(error, |tag| {
-                            let &(node, scene) = shader_nodes.get(usize::try_from(tag).ok()?)?;
-                            Some((node, composition.template_name(scene)))
+                            let &(node, kind, scene) =
+                                shader_nodes.get(usize::try_from(tag).ok()?)?;
+                            Some(((node, kind), composition.template_name(scene)))
                         })
                     })?;
                 self.resolve(raster)?;
@@ -688,11 +737,13 @@ impl FrameGraph {
             output_format,
             reads: OutputSet::default(),
             shader_nodes: Vec::new(),
+            graph: None,
         };
         // The template of each of `programs.shader_nodes`.
         let mut shader_templates = Vec::new();
         let walked = composition.try_for_each_recorded_node(|template, graph, node| {
             programs.reads = reads_of(graph, node);
+            programs.graph = Some(graph);
             let built = node
                 .programs(&mut programs)
                 .map_err(|error| in_scene(error, template));
@@ -1020,8 +1071,9 @@ pub(crate) struct FrameCx<'a> {
     /// How many nodes that count towards the depth limit the walk is recording inside.
     depth: crate::scope::Depth,
     pub(crate) text_uploads: TextUploads,
-    /// The node and scene of each runtime shader recorded, by the tag its program was queued with.
-    shader_nodes: Vec<(NodeId, SceneId)>,
+    /// The node, its kind and its scene of each runtime shader recorded, by the tag its program
+    /// was queued with.
+    shader_nodes: Vec<(NodeId, &'static str, SceneId)>,
     text_atlas: &'a Arc<Mutex<lumen_text::GlyphAtlas>>,
     atlas_texture: &'a mut Option<Arc<wgpu::Texture>>,
     #[cfg(feature = "ffmpeg")]

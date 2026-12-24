@@ -14,14 +14,14 @@ use lumen_gpu::{
     TexRef, TextureDomain, wgpu,
 };
 
-use super::collect::{Collected, CopySource, GpuMesh, linear_color};
-use super::{Light3d, Render3d, Render3dOutput, Render3dOutputDelegate};
+use super::collect::{Collected, CopySource, GpuMesh, SurfaceShader, linear_color};
+use super::{Light3d, Material3d, Render3d, Render3dOutput, Render3dOutputDelegate};
 use crate::error::{LumenError, RenderError};
 use crate::gpu::frame_graph::{
     ComputeProgram, FrameCx, Programs, Raster, RecordNode, RenderProgram,
 };
-use crate::node::OutputPort;
 use crate::node::{Deferred, DelegateEvalContext, DelegateEvaluable, required_input};
+use crate::node::{JsonNode, Node, NodeId, NodeKind, OutputPort};
 use std::borrow::Cow;
 
 pub(crate) const SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl");
@@ -317,6 +317,113 @@ const SCENE_3D_ALBEDO: RenderProgram = RenderProgram {
     fragment: "fs_albedo",
     ..SCENE_3D_LIGHT
 };
+
+/// What a surface shader's programs bind beside their namesakes': the frame's `lumen` globals
+/// and the material's uniforms.
+const SURFACE_BINDINGS: [LayoutEntry; 2] = [
+    LayoutEntry::staged(36, wgpu::ShaderStages::FRAGMENT, LayoutKind::Uniform),
+    LayoutEntry::staged(37, wgpu::ShaderStages::FRAGMENT, LayoutKind::Uniform),
+];
+/// The maps a surface shader's data and shadow programs read beyond their namesakes', since the
+/// shader may read any of the surface: metalness and roughness, normals, glow and the raster
+/// metalness in the occlusion slot.
+const SURFACE_MAPS: [LayoutEntry; 6] = [
+    LayoutEntry::staged(11, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(13, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(14, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(16, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(18, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(19, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+];
+/// What a surface shader's shadow program reads beyond the maps: the globals, for the render's
+/// camera, and the normal map.
+const SURFACE_SHADOW_EXTRA: [LayoutEntry; 3] = [
+    LayoutEntry::staged(0, VERTEX_FRAGMENT, LayoutKind::Uniform),
+    LayoutEntry::staged(12, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(17, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+];
+
+/// `parts` joined into one layout of `N` entries.
+const fn joined<const N: usize>(parts: &[&[LayoutEntry]]) -> [LayoutEntry; N] {
+    let mut out = [SURFACE_BINDINGS[0]; N];
+    let (mut part, mut at) = (0, 0);
+    while part < parts.len() {
+        let mut entry = 0;
+        while entry < parts[part].len() {
+            out[at] = parts[part][entry];
+            (entry, at) = (entry + 1, at + 1);
+        }
+        part += 1;
+    }
+    assert!(at == N, "the parts fill the layout");
+    out
+}
+
+const SURFACE_LAYOUT: [LayoutEntry; LAYOUT.len() + 2] = joined(&[LAYOUT, &SURFACE_BINDINGS]);
+const SURFACE_DATA_LAYOUT: [LayoutEntry; DATA_LAYOUT.len() + 8] =
+    joined(&[DATA_LAYOUT, &SURFACE_MAPS, &SURFACE_BINDINGS]);
+const SURFACE_SHADED_DATA_LAYOUT: [LayoutEntry; SHADED_DATA_LAYOUT.len() + 2] =
+    joined(&[SHADED_DATA_LAYOUT, &SURFACE_BINDINGS]);
+const SURFACE_SHADOW_LAYOUT: [LayoutEntry; SHADOW_LAYOUT.len() + 11] = joined(&[
+    SHADOW_LAYOUT,
+    &SURFACE_SHADOW_EXTRA,
+    &SURFACE_MAPS,
+    &SURFACE_BINDINGS,
+]);
+
+/// The programs drawing surfaces with a surface shader, each its namesake in [`LIT`] with the
+/// shader run on the surface, by the same rows, plain and masked. Each shader builds them from its
+/// own module, so they name no source.
+static SURFACE_LIT: [[RenderProgram; 2]; 4] = [
+    [
+        surface("scene-3d-surface", "fs_surface"),
+        surface("scene-3d-surface-masked", "fs_surface_masked"),
+    ],
+    [
+        surface("scene-3d-surface-matte", "fs_surface_matte"),
+        surface("scene-3d-surface-masked-matte", "fs_surface_masked_matte"),
+    ],
+    [
+        surface("scene-3d-surface-mattes", "fs_surface_mattes"),
+        surface("scene-3d-surface-masked-mattes", "fs_surface_masked_mattes"),
+    ],
+    [
+        surface("scene-3d-surface-split", "fs_surface_split"),
+        surface("scene-3d-surface-masked-split", "fs_surface_masked_split"),
+    ],
+];
+const SURFACE_SHADOW: RenderProgram = RenderProgram {
+    vertex: "vs_surface_shadow",
+    layout: &SURFACE_SHADOW_LAYOUT,
+    ..surface("scene-3d-surface-shadow", "fs_surface_shadow")
+};
+const SURFACE_DEPTH: RenderProgram = RenderProgram {
+    layout: &SURFACE_DATA_LAYOUT,
+    ..surface("scene-3d-surface-depth", "fs_surface_depth")
+};
+const SURFACE_NORMAL: RenderProgram = RenderProgram {
+    layout: &SURFACE_DATA_LAYOUT,
+    ..surface("scene-3d-surface-normal", "fs_surface_normal")
+};
+const SURFACE_LIGHT: RenderProgram = RenderProgram {
+    layout: &SURFACE_SHADED_DATA_LAYOUT,
+    ..surface("scene-3d-surface-light", "fs_surface_light")
+};
+const SURFACE_ALBEDO: RenderProgram = RenderProgram {
+    layout: &SURFACE_SHADED_DATA_LAYOUT,
+    ..surface("scene-3d-surface-albedo", "fs_surface_albedo")
+};
+
+const fn surface(label: &'static str, fragment: &'static str) -> RenderProgram {
+    RenderProgram {
+        label,
+        shader: "",
+        vertex: "vs_surface",
+        fragment,
+        layout: &SURFACE_LAYOUT,
+    }
+}
+
 const SCENE_3D_DEPTH_STORE: ComputeProgram =
     ComputeProgram::spatial("scene-3d-depth-store", DEPTH_SHADER);
 const SCENE_3D_RESOLVE: ComputeProgram = ComputeProgram {
@@ -423,6 +530,74 @@ pub(crate) struct GpuGlobals {
     pub(crate) depth_far: f32,
 }
 
+/// The `lumen` globals a surface shader reads.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
+#[shader_layout(wgsl = "SurfaceGlobals", source = super::surface_shader::SURFACE_PRELUDE)]
+struct SurfaceGlobals {
+    time: f32,
+    frame: u32,
+    resolution: [f32; 2],
+}
+
+/// What runs drawn with a surface shader bind beside the scene shader's: the frame's `lumen`
+/// globals and each of the scene's surface shaders' uniforms.
+struct SurfaceDraws<'a> {
+    shaders: &'a [SurfaceShader],
+    lumen: Option<Res>,
+    uniforms: Vec<Res>,
+}
+
+impl<'a> SurfaceDraws<'a> {
+    /// The bindings of `shaders` for a render of `size`, which a scene without any doesn't
+    /// upload.
+    fn new(cx: &mut FrameCx<'_>, shaders: &'a [SurfaceShader], size: Size) -> Self {
+        let lumen = (!shaders.is_empty()).then(|| {
+            let expr = cx.expr();
+            let globals = SurfaceGlobals {
+                time: expr.time_seconds() as f32,
+                frame: expr.frame as u32,
+                resolution: [size.width as f32, size.height as f32],
+            };
+            cx.rec.uniform(&globals)
+        });
+        let uniforms = shaders
+            .iter()
+            .map(|shader| cx.rec.uniform_bytes(&shader.uniforms))
+            .collect();
+        Self {
+            shaders,
+            lumen,
+            uniforms,
+        }
+    }
+
+    /// `program` built from surface shader `index`'s module.
+    fn program(
+        &self,
+        cx: &mut FrameCx<'_>,
+        index: u32,
+        program: &RenderProgram,
+        target: RenderTargetSpec,
+    ) -> crate::Result<lumen_gpu::ProgramRef> {
+        let shader = &self.shaders[index as usize];
+        cx.dynamic_render_program(
+            (shader.material, Material3d::KIND),
+            program,
+            &shader.shader,
+            target,
+        )
+    }
+
+    /// What a run drawn with surface shader `index` binds beside the rest.
+    fn bindings(&self, index: u32) -> [(u32, Res); 2] {
+        [
+            (36, self.lumen.expect("a scene with surface shaders")),
+            (37, self.uniforms[index as usize]),
+        ]
+    }
+}
+
 /// Keep in sync with `Environment` in `scene.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
@@ -506,7 +681,9 @@ pub(crate) struct GpuObject {
     pub(crate) matte: u32,
     /// The object's row of the projector table, with [`FLAG_PROJECTED`]; 0 otherwise.
     pub(crate) projector: u32,
-    _pad: [u32; 3],
+    /// The index of the copy the object is, or [`COPY_FROM_LIST`] for its instances' own.
+    pub(crate) copy: u32,
+    _pad: [u32; 2],
     /// [`Object::part`]'s edges, or the whole quad's.
     pub(crate) part: [f32; 4],
     /// The sheen's colour, then its roughness.
@@ -558,6 +735,8 @@ pub(crate) struct GpuRun {
 
 pub(crate) const NO_INSTANCES: u32 = u32::MAX;
 pub(crate) const NO_MATTE: u32 = u32::MAX;
+/// An object whose copies are drawn from a list, which gives each its index.
+const COPY_FROM_LIST: u32 = u32::MAX;
 
 /// One copy's row of an instance buffer, 64 bytes; keep in sync with `Instance` in `scene.wgsl`.
 #[repr(C)]
@@ -567,8 +746,10 @@ pub(crate) struct GpuInstance {
     /// The rows of the copy's placement, which is affine.
     pub(crate) rows: [[f32; 4]; 3],
     /// The linear colour that multiplies the copy's base colour and emissive light; white leaves
-    /// them as they are. The shader ignores its alpha.
-    pub(crate) tint: [f32; 4],
+    /// them as they are.
+    pub(crate) tint: [f32; 3],
+    /// The copy's index among those its `instance_3d` places, or a particle's slot.
+    pub(crate) copy: u32,
 }
 
 /// The rows of `placements`' instance buffer.
@@ -579,10 +760,10 @@ fn gpu_instances(placements: &super::collect::Placements) -> Vec<GpuInstance> {
         .enumerate()
         .map(|(index, placement)| {
             let rows = placement.transpose();
-            let [r, g, b] = placements.tint(index);
             GpuInstance {
                 rows: [rows.x_axis, rows.y_axis, rows.z_axis].map(Into::into),
-                tint: [r, g, b, 1.0],
+                tint: placements.tint(index),
+                copy: placements.copy(index),
             }
         })
         .collect()
@@ -645,15 +826,20 @@ fn lit_programs(
     split: bool,
     sheen: bool,
 ) -> (&'static RenderProgram, &'static RenderProgram, u32) {
-    let (row, extra_targets) = match (split, names) {
+    let (row, extra_targets) = lit_row(names, split);
+    let column = 2 * usize::from(sheen);
+    (&LIT[row][column], &LIT[row][column + 1], extra_targets)
+}
+
+/// The row of [`LIT`] drawing `names` mattes, split when `split` is set, and its extra targets.
+fn lit_row(names: usize, split: bool) -> (usize, u32) {
+    match (split, names) {
         (false, 0) => (0, 0),
         (false, 1..=3) => (1, 1),
         (false, _) => (2, 2),
         (true, 0) => (3, 2),
         (true, _) => (3, 3),
-    };
-    let column = 2 * usize::from(sheen);
-    (&LIT[row][column], &LIT[row][column + 1], extra_targets)
+    }
 }
 
 /// Whether `scene` drawn with `params` shows colour that skips tone mapping, which a view through
@@ -671,6 +857,11 @@ fn shows_displayed_color(
                     && (surface.texture.is_some()
                         || surface.unlit_shadows > 0.0 && surface.receive_shadows)
         })
+}
+
+/// [`lit_programs`] for surfaces with a surface shader, which have no sheen.
+fn surface_lit_programs(names: usize, split: bool) -> &'static [RenderProgram; 2] {
+    &SURFACE_LIT[lit_row(names, split).0]
 }
 
 /// The background goes under what the scene drew, showing through as much as it leaves
@@ -698,14 +889,15 @@ fn split_background_spec() -> RenderTargetSpec {
     }
 }
 
-/// The program drawing `output`, unless it is drawn lit, as colour and mattes are.
-fn data_program(output: Render3dOutput) -> Option<&'static RenderProgram> {
+/// The programs drawing `output`, without and with a surface shader, unless it is drawn lit, as
+/// colour and mattes are.
+fn data_program(output: Render3dOutput) -> Option<[&'static RenderProgram; 2]> {
     match output {
         Render3dOutput::Color | Render3dOutput::Matte => None,
-        Render3dOutput::Depth => Some(&SCENE_3D_DEPTH),
-        Render3dOutput::Normal => Some(&SCENE_3D_NORMAL),
-        Render3dOutput::Light => Some(&SCENE_3D_LIGHT),
-        Render3dOutput::Albedo => Some(&SCENE_3D_ALBEDO),
+        Render3dOutput::Depth => Some([&SCENE_3D_DEPTH, &SURFACE_DEPTH]),
+        Render3dOutput::Normal => Some([&SCENE_3D_NORMAL, &SURFACE_NORMAL]),
+        Render3dOutput::Light => Some([&SCENE_3D_LIGHT, &SURFACE_LIGHT]),
+        Render3dOutput::Albedo => Some([&SCENE_3D_ALBEDO, &SURFACE_ALBEDO]),
     }
 }
 
@@ -900,7 +1092,12 @@ fn gpu_object(
         unlit_shadows: surface.unlit_shadows,
         matte: object.matte.map_or(NO_MATTE, u32::from),
         projector: projector.unwrap_or(0) as u32,
-        _pad: [0; 3],
+        copy: object.copy.unwrap_or(if object.instanced.is_some() {
+            COPY_FROM_LIST
+        } else {
+            0
+        }),
+        _pad: [0; 2],
         part: object.part.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         sheen: [
             surface.sheen_color[0],
@@ -1096,7 +1293,7 @@ pub(crate) fn lens_programs(
     camera: &super::Camera3d,
     programs: &mut Programs<'_>,
 ) -> crate::Result<()> {
-    if !matches!(camera.params.f_stop, Deferred::Value(f_stop) if f_stop <= 0.0) {
+    if lens_may_open(camera) {
         for program in LENS_COLOR.iter().chain(&LENS_MATTE) {
             programs.compute(program)?;
         }
@@ -1116,6 +1313,11 @@ pub(crate) fn lens_programs(
     Ok(())
 }
 
+/// Whether `camera`'s `f_stop` may be above 0, opening its lens.
+fn lens_may_open(camera: &super::Camera3d) -> bool {
+    !matches!(camera.params.f_stop, Deferred::Value(f_stop) if f_stop <= 0.0)
+}
+
 /// Builds the programs drawing a surface as a shadow catcher, facing either way or both, when
 /// `shadow_catcher` may be on.
 pub(crate) fn catcher_programs(
@@ -1125,6 +1327,68 @@ pub(crate) fn catcher_programs(
     if may(shadow_catcher) {
         for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
             programs.render(&SCENE_3D, replace_spec(cull), CATCHER_VARIANT)?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds the programs of the surface shaders of the materials the scene `scene` holds: the lit
+/// draw's with `mattes` mattes when it is drawn, and split without mattes when a camera's lens may
+/// open, as [`lens_programs`] builds them, those of `data` outputs, and the shadow program when a
+/// light may cast shadows. The scenes of a clip's templates build theirs when first drawn, as
+/// masked surfaces do.
+fn surface_programs(
+    programs: &mut Programs<'_>,
+    scene: NodeId,
+    mattes: Option<usize>,
+    data: &[&'static RenderProgram],
+) -> crate::Result<()> {
+    let graph = programs.graph();
+    let mut materials = Vec::new();
+    let (mut shadows, mut lens) = (false, false);
+    let mut reached = std::collections::HashSet::new();
+    let mut pending = vec![scene];
+    while let Some(id) = pending.pop() {
+        let Some(node) = graph.nodes.get(&id).filter(|_| reached.insert(id)) else {
+            continue;
+        };
+        match node {
+            NodeKind::Material3d(material) if material.shared.is_some() => materials.push(material),
+            NodeKind::Light3d(light) => shadows |= may(&light.params.cast_shadows),
+            NodeKind::Camera3d(camera) => lens |= lens_may_open(camera),
+            _ => {}
+        }
+        pending.extend(
+            node.input_ports()
+                .into_iter()
+                .flatten()
+                .map(|input| input.node),
+        );
+    }
+    for material in materials {
+        let shader = material.shared.as_deref().expect("a surface shader");
+        let at = (material.id, Material3d::KIND);
+        let lit = mattes.map(|mattes| (mattes, false));
+        let split = (lens && mattes.is_some()).then_some((0, true));
+        for (names, split) in lit.into_iter().chain(split) {
+            let extra_targets = lit_row(names, split).1;
+            for (depth, cull) in VARIANTS {
+                let target = RenderTargetSpec {
+                    extra_targets,
+                    ..spec(depth, cull)
+                };
+                let program = &surface_lit_programs(names, split)[0];
+                programs.dynamic_render(at, program, shader, target)?;
+            }
+        }
+        for program in data {
+            for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                programs.dynamic_render(at, program, shader, replace_spec(cull))?;
+            }
+        }
+        if shadows && may(&material.params.cast_shadows) {
+            let target = RenderTargetSpec::depth_only(DepthTest::Write, None);
+            programs.dynamic_render(at, &SURFACE_SHADOW, shader, target)?;
         }
     }
     Ok(())
@@ -1155,7 +1419,7 @@ impl Render3d {
         collected: &Collected,
         size: Size,
         data: Render3dOutput,
-        data_program: &'static RenderProgram,
+        [data_program, surface_program]: [&'static RenderProgram; 2],
     ) -> crate::Result<Raster> {
         let shaded = matches!(data, Render3dOutput::Light | Render3dOutput::Albedo);
         let placed;
@@ -1221,10 +1485,18 @@ impl Render3d {
         ));
         let views = atlas.map_or(1, |atlas| atlas.views.len() as u32);
         let tables = Tables::new(cx, collected, &draws, views, (&projectors, atlas))?;
+        let surfaces = SurfaceDraws::new(cx, &collected.shaders, size);
         let clamp = clamp_sampler(cx);
         let mut lit_bindings = Vec::new();
         if let Some(direct) = &direct {
-            let shadows = shadow_pass(cx, atlas, &draws, &tables, unread, clamp)?;
+            let shadows = shadow_pass(
+                cx,
+                atlas,
+                (&draws, &tables, &surfaces),
+                globals,
+                unread,
+                clamp,
+            )?;
             lit_bindings = vec![
                 (4, direct.lights),
                 (20, shadows.views),
@@ -1244,8 +1516,11 @@ impl Render3d {
             .rec
             .acquire(size, DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
         for (drawn, (run, &run_tables)) in draws.runs.iter().zip(&tables.runs).enumerate() {
-            let program =
-                cx.render_program(data_program, replace_spec(cull(&run.key, &camera)), 0)?;
+            let spec = replace_spec(cull(&run.key, &camera));
+            let program = match run.key.shader {
+                Some(index) => surfaces.program(cx, index, surface_program, spec)?,
+                None => cx.render_program(data_program, spec, 0)?,
+            };
             let raster_sampler = plain_raster_sampler(cx, &run.key, clamp);
             let mut bindings = vec![(0, globals)];
             bindings.extend(run_bindings(
@@ -1257,13 +1532,17 @@ impl Render3d {
             ));
             bindings.extend_from_slice(&lit_bindings);
             let maps = map_bindings(cx, &run.key, unread, clamp, |_, _| raster_sampler);
-            // Depth and normals read only the maps that cut surfaces out and tilt their normals.
+            // Depth and normals read only the maps that cut surfaces out and tilt their normals,
+            // unless a surface shader may read the rest.
             let read_maps = (0..5)
                 .zip(maps)
-                .filter(|&(slot, _)| shaded || slot == 0 || slot == 2);
+                .filter(|&(slot, _)| shaded || run.key.shader.is_some() || slot == 0 || slot == 2);
             for (slot, (tex, map_sampler)) in read_maps {
                 bindings.push((10 + slot, Res::Tex(tex)));
                 bindings.push((15 + slot, Res::Sampler(map_sampler)));
+            }
+            if let Some(index) = run.key.shader {
+                bindings.extend(surfaces.bindings(index));
             }
             let load = if drawn == 0 {
                 TargetLoad::Clear
@@ -1397,11 +1676,13 @@ impl RecordNode for Render3d {
         };
         let color = reads.contains(&Render3dOutput::Color);
         let mut lit = false;
+        let mut surface_data = Vec::new();
         for output in reads {
-            if let Some(data_program) = data_program(output) {
+            if let Some([data_program, surface_program]) = data_program(output) {
                 for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
                     programs.render(data_program, replace_spec(cull), 0)?;
                 }
+                surface_data.push(surface_program);
                 if output == Render3dOutput::Depth {
                     programs.compute(&SCENE_3D_DEPTH_STORE)?;
                 }
@@ -1429,6 +1710,9 @@ impl RecordNode for Render3d {
             if mattes > 0 {
                 programs.compute(&SCENE_3D_MATTE_RESOLVE)?;
             }
+        }
+        if let Some(scene) = self.scene {
+            surface_programs(programs, scene.node, lit.then_some(mattes), &surface_data)?;
         }
         Ok(())
     }
@@ -1498,8 +1782,8 @@ impl RecordNode for Render3d {
             Cow::Owned(walk(cx)?)
         };
         let output = Render3dOutput::of_port(port).unwrap_or(self.default_output());
-        if let Some(program) = data_program(output) {
-            return self.record_data(cx, &params, &collected, size, output, program);
+        if let Some(programs) = data_program(output) {
+            return self.record_data(cx, &params, &collected, size, output, programs);
         }
         if output == Render3dOutput::Matte {
             for name in collected.unused_mattes() {
@@ -1616,6 +1900,7 @@ impl Render3d {
             centre.tone_mapping = TONE_LIGHT;
         }
         let globals = cx.rec.uniform(&centre);
+        let surfaces = SurfaceDraws::new(cx, &collected.shaders, size);
         let views = atlas.as_ref().map_or(1, |atlas| atlas.views.len() as u32);
         let tables = Tables::new(cx, &collected, &draws, views, (&projectors, atlas.as_ref()))?;
 
@@ -1649,7 +1934,14 @@ impl Render3d {
             views: shadow_views,
             map: shadow_map,
             sampler: shadow_sampler,
-        } = shadow_pass(cx, atlas.as_ref(), &draws, &tables, unread, clamp)?;
+        } = shadow_pass(
+            cx,
+            atlas.as_ref(),
+            (&draws, &tables, &surfaces),
+            globals,
+            unread,
+            clamp,
+        )?;
 
         let environment_bindings = bind_environment(
             cx,
@@ -1688,13 +1980,17 @@ impl Render3d {
                 extra_targets,
                 ..target
             };
-            let (lit, masked, _) = lit_programs(mattes, split, run.key.sheen);
-            let shader = if run.key.masked && !run.key.shadow_catcher {
-                masked
-            } else {
-                lit
+            let masked_run = run.key.masked && !run.key.shadow_catcher;
+            let program = match run.key.shader {
+                Some(index) => {
+                    let program = &surface_lit_programs(mattes, split)[usize::from(masked_run)];
+                    surfaces.program(cx, index, program, target)?
+                }
+                None => {
+                    let (lit, masked, _) = lit_programs(mattes, split, run.key.sheen);
+                    cx.render_program(if masked_run { masked } else { lit }, target, variant)?
+                }
             };
-            let program = cx.render_program(shader, target, variant)?;
             let sampler = |cx: &mut FrameCx<'_>, texture: TexRef| {
                 if run.key.nearest {
                     nearest_sampler(cx)
@@ -1733,6 +2029,9 @@ impl Render3d {
                 };
                 bindings.push((texture_binding, Res::Tex(texture)));
                 bindings.push((sampler_binding, Res::Sampler(sampler)));
+            }
+            if let Some(index) = run.key.shader {
+                bindings.extend(surfaces.bindings(index));
             }
             let draw = LitDraw {
                 program,
@@ -2053,12 +2352,12 @@ struct Shadows {
 }
 
 /// Draws the shadow casters of `draws` into `atlas`'s views, or takes the empty shadow map when
-/// no light casts one.
+/// no light casts one. Casters with a surface shader also bind the render's `globals`.
 fn shadow_pass(
     cx: &mut FrameCx<'_>,
     atlas: Option<&ShadowAtlas>,
-    draws: &Draws<GpuMesh, TexRef>,
-    tables: &Tables,
+    (draws, tables, surfaces): (&Draws<GpuMesh, TexRef>, &Tables, &SurfaceDraws<'_>),
+    globals: Res,
     unread: TexRef,
     clamp: lumen_gpu::SamplerRef,
 ) -> crate::Result<Shadows> {
@@ -2078,11 +2377,8 @@ fn shadow_pass(
                 DEPTH_FORMAT,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             );
-            let program = cx.render_program(
-                &SCENE_3D_SHADOW,
-                RenderTargetSpec::depth_only(DepthTest::Write, None),
-                0,
-            )?;
+            let target = RenderTargetSpec::depth_only(DepthTest::Write, None);
+            let program = cx.render_program(&SCENE_3D_SHADOW, target, 0)?;
             let views = atlas.views.len() as u32;
             let casting = draws.runs.iter().zip(&tables.runs);
             for (cast, (run, &run_tables)) in
@@ -2103,6 +2399,19 @@ fn shadow_pass(
                     unread,
                     raster_sampler,
                 ));
+                let program = match run.key.shader {
+                    Some(index) => {
+                        let maps = map_bindings(cx, &run.key, unread, clamp, |_, _| raster_sampler);
+                        for (slot, (tex, map_sampler)) in (0..5).zip(maps).skip(1) {
+                            bindings.push((10 + slot, Res::Tex(tex)));
+                            bindings.push((15 + slot, Res::Sampler(map_sampler)));
+                        }
+                        bindings.push((0, globals));
+                        bindings.extend(surfaces.bindings(index));
+                        surfaces.program(cx, index, &SURFACE_SHADOW, target)?
+                    }
+                    None => program,
+                };
                 let load = if cast == 0 {
                     TargetLoad::Clear
                 } else {

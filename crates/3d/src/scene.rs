@@ -270,6 +270,9 @@ pub struct Surface<T> {
     /// they take away, times the base colour's alpha. It hides what is behind it, casts no shadows
     /// and is drawn before other objects.
     pub shadow_catcher: bool,
+    /// Which of the frame's surface shaders, each a shader and its uniform values, the surface is
+    /// drawn with: its own programs run it between reading the surface and lighting it.
+    pub shader: Option<u32>,
 }
 
 impl<T> Default for Surface<T> {
@@ -299,6 +302,7 @@ impl<T> Default for Surface<T> {
             receive_shadows: true,
             unlit_shadows: 0.0,
             shadow_catcher: false,
+            shader: None,
         }
     }
 }
@@ -346,6 +350,9 @@ pub struct Object<M, T> {
     pub instanced: Option<Instanced>,
     /// The channel of the drawer's mattes the object's coverage goes to, if any.
     pub matte: Option<u8>,
+    /// For an object copied on its own as one of a list's copies, that copy's index in the list.
+    /// `None` for an object never copied, and one whose copies are drawn from a list, which says.
+    pub copy: Option<u32>,
 }
 
 /// How the copies of an instanced object face, from the sign of their placements' determinant.

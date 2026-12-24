@@ -1,5 +1,5 @@
-//! Compiles a `wgsl_shader`'s source as a native renderer does, so loading reports a shader that
-//! doesn't compile. The browser build leaves this to the browser's WebGPU.
+//! Compiles a `wgsl_shader`'s or a surface shader's source as a native renderer does, so loading
+//! reports a shader that doesn't compile. The browser build leaves this to the browser's WebGPU.
 
 use std::collections::HashMap;
 
@@ -77,19 +77,30 @@ fn module_reads_time(assembled: &str) -> bool {
 }
 
 fn compile_problem(assembled: &str, source: &str) -> Option<String> {
-    let module = match Frontend::new().parse(assembled) {
-        Ok(module) => module,
-        Err(error) => {
-            let spans = error.labels().map(|(span, _)| span);
-            return Some(located(assembled, source, spans, error.message()));
-        }
-    };
-    match Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) {
-        Ok(info) => entry_problem(&module, assembled, source)
+    match validated(assembled, source) {
+        Ok((module, info)) => entry_problem(&module, assembled, source)
             .or_else(|| binding_problem(&module, &info, assembled, source)),
+        Err(problem) => Some(problem),
+    }
+}
+
+/// Why `assembled`, the user's `source` followed by what the engine appends, fails to parse or
+/// validate, as [`problem`] finds it, without asking for an entry point or bindings.
+pub(crate) fn module_problem(assembled: &str, source: &str) -> Option<String> {
+    lumen_gpu::on_shader_compile_stack(|| validated(assembled, source).err())
+        .unwrap_or_else(|error| Some(format!("could not start compiling the shader: {error}")))
+}
+
+fn validated(assembled: &str, source: &str) -> Result<(Module, ModuleInfo), String> {
+    let module = Frontend::new().parse(assembled).map_err(|error| {
+        let spans = error.labels().map(|(span, _)| span);
+        located(assembled, source, spans, error.message())
+    })?;
+    match Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) {
+        Ok(info) => Ok((module, info)),
         Err(error) => {
             let spans = error.spans().map(|(span, _)| *span);
-            Some(located(assembled, source, spans, &chain(error.as_inner())))
+            Err(located(assembled, source, spans, &chain(error.as_inner())))
         }
     }
 }

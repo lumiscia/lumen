@@ -653,17 +653,6 @@ fn a_material_3ds_roughness_and_metallic_maps_multiply_them_by_the_red_a_hex_col
         scene.0["blend_space"] = json!(blend_space);
         frame_of(scene, &media)
     };
-    let differ = |a: &Frame, b: &Frame| {
-        every_pixel()
-            .map(|(x, y)| {
-                (0..4)
-                    .map(|c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c]))
-                    .max()
-            })
-            .max()
-            .flatten()
-            .unwrap_or(0)
-    };
     for blend_space in ["linear", "srgb"] {
         let full = json!({ "metallic": 1, "roughness": 1 });
         let mapped = sphere_of(full.clone(), true, blend_space);
@@ -684,12 +673,38 @@ fn a_material_3ds_roughness_and_metallic_maps_multiply_them_by_the_red_a_hex_col
     }
 }
 
+/// The most any channel of any pixel differs between `a` and `b`.
+fn differ(a: &Frame, b: &Frame) -> u8 {
+    every_pixel()
+        .flat_map(|(x, y)| (0..4).map(move |c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c])))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_surface_shader_lights_a_sphere_as_the_params_it_sets_do() {
+    let shader = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.metallic = 0.6;
+    out.roughness = 0.3;
+    out.emissive = vec3<f32>(0.2);
+    return out;
+}";
+    let lit = |params: Value| frame_of(render_3d(sphere(params)), &TestMedia::default());
+    let set = lit(json!({ "metallic": 0.6, "roughness": 0.3, "emissive": 0.2 }));
+    assert!(differ(&set, &lit(json!({ "shader": shader }))) <= 1);
+    assert!(
+        differ(&set, &lit(json!({}))) > 20,
+        "the params change the sphere"
+    );
+}
+
 #[test]
 fn a_material_3d_that_reads_the_frame_redraws_the_scene_and_a_static_one_keeps_it() {
     let gpu = gpu();
     let media = TestMedia::default();
-    let frames = |color: Value| {
-        let mut composition = shared_material(color).frames(4);
+    let frames = |scene: Scene| {
+        let mut composition = scene.frames(4);
         composition.0["timeline"]["fps"] = json!(4);
         let composition = Composition::from(composition);
         let mut renderer = gpu.renderer();
@@ -699,16 +714,25 @@ fn a_material_3d_that_reads_the_frame_redraws_the_scene_and_a_static_one_keeps_i
         (frames, renderer.skipped_pass_count())
     };
 
-    let (still, skipped) = frames(json!(RED));
+    let (still, skipped) = frames(shared_material(json!(RED)));
     assert!(still.iter().all(|frame| frame.rgba == still[0].rgba));
     assert!(
         skipped >= 3 * 2,
         "frames after the first read the kept draw and resolve, skipping {skipped} passes"
     );
 
-    let (moving, skipped) = frames(json!("=rgb(frame * 40, 0, 0)"));
+    let (moving, skipped) = frames(shared_material(json!("=rgb(frame * 40, 0, 0)")));
     assert_eq!(skipped, 0, "a material that animates renders every frame");
-    for pair in moving.windows(2) {
+    // A surface shader may read the time, which a still material's then shows.
+    let mut timed = shared_material(json!(RED));
+    timed.0["nodes"][0]["params"]["shader"] = json!(
+        "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    return Surface(vec4<f32>(lumen.time, 0.0, 0.0, 1.0), 0.0, 1.0, material.normal, vec3<f32>(0.0));
+}"
+    );
+    let (timed, timed_skipped) = frames(timed);
+    assert_eq!(timed_skipped, 0, "a surface shader renders every frame");
+    for pair in moving.windows(2).chain(timed.windows(2)) {
         assert!(
             pair[0].pixel(14, CENTER) != pair[1].pixel(14, CENTER)
                 && pair[0].pixel(49, CENTER) != pair[1].pixel(49, CENTER),
@@ -1110,19 +1134,39 @@ fn a_closed_lens_or_one_sample_draws_a_pinhole_and_an_open_lens_blurs_what_is_ou
 fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rasters_colours() {
     // A light 20 times brighter than white, 4 pixels across and out of focus, in front of an unlit
     // plane showing a gradient, in focus and filling the view. The plane is half opaque and glows,
-    // so that much of it is brighter than its alpha covers.
-    let scene = |camera: Value| {
+    // so that much of it is brighter than its alpha covers. Surface shaders may set both glows.
+    let glow = |emissive: &str| {
+        format!(
+            "fn surface(in: SurfaceInput, material: Surface) -> Surface {{
+    var out = material;
+    out.emissive = {emissive};
+    return out;
+}}"
+        )
+    };
+    let scene = |camera: Value, shaded: bool| {
+        let white = [255, 255, 255, 255];
+        let (light_material, plate_material) = match shaded {
+            true => (
+                json!({ "color": white, "shader": glow("vec3<f32>(20.0)") }),
+                json!({ "unlit": true, "opacity": 0.5, "shader": glow("material.base_color.rgb") }),
+            ),
+            false => (
+                json!({ "color": white, "emissive": 20 }),
+                json!({ "unlit": true, "opacity": 0.5, "emissive": 1 }),
+            ),
+        };
         render_3d_with(
             json!({ "tone_mapping": "aces" }),
             vec![
-                material(11, json!({ "color": [255, 255, 255, 255], "emissive": 20 })),
+                material(11, light_material),
                 with_material(
                     json!({ "id": 1, "type": "shape_3d", "params": {
                         "size": [0.016, 0.016, 0.01], "position": [0, 0, 3.5] } }),
                     11,
                 ),
                 plate(10),
-                material(12, json!({ "unlit": true, "emissive": 1, "opacity": 0.5 })),
+                material(12, plate_material),
                 with_material(plane(2, 10, json!({ "width": 0.875 })), 12),
                 json!({ "id": 3, "type": "camera_3d", "params": {
                     "fov": 10, "position": [0, 0, 5], "focus_distance": 5, "f_stop": camera } }),
@@ -1132,26 +1176,29 @@ fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rast
     };
     let gpu = gpu();
     let media = gradient();
-    let draw = |f_stop: f64| {
-        gpu.with_renderer(|renderer| render(renderer, &scene(json!(f_stop)).into(), 0.0, &media))
-    };
-    let (pinhole, lens) = (draw(0.0), draw(2.0));
-    for (x, y) in [(4, 4), (60, 8), (8, 60), (56, 56)] {
-        let (sharp, blurred) = (pinhole.pixel(x, y), lens.pixel(x, y));
-        assert!(
-            sharp.iter().zip(blurred).all(|(&a, b)| a.abs_diff(b) <= 1),
-            "the plane at ({x}, {y}) is {blurred:?} through the lens, {sharp:?} through a pinhole"
-        );
-    }
-    for x in [CENTER - 4, CENTER + 4] {
-        assert!(
-            pinhole.pixel(x, CENTER)[..3].iter().any(|&c| c < 200),
-            "the light is sharp through a pinhole"
-        );
-        let glow = lens.pixel(x, CENTER);
-        assert!(
-            glow.iter().all(|&c| c >= 250),
-            "the blurred light is white at ({x}, {CENTER}): {glow:?}"
-        );
+    for shaded in [false, true] {
+        let draw = |f_stop: f64| {
+            let scene = scene(json!(f_stop), shaded).into();
+            gpu.with_renderer(|renderer| render(renderer, &scene, 0.0, &media))
+        };
+        let (pinhole, lens) = (draw(0.0), draw(2.0));
+        for (x, y) in [(4, 4), (60, 8), (8, 60), (56, 56)] {
+            let (sharp, blurred) = (pinhole.pixel(x, y), lens.pixel(x, y));
+            assert!(
+                sharp.iter().zip(blurred).all(|(&a, b)| a.abs_diff(b) <= 1),
+                "the plane at ({x}, {y}) is {blurred:?} through the lens, {sharp:?} through a pinhole"
+            );
+        }
+        for x in [CENTER - 4, CENTER + 4] {
+            assert!(
+                pinhole.pixel(x, CENTER)[..3].iter().any(|&c| c < 200),
+                "the light is sharp through a pinhole"
+            );
+            let glow = lens.pixel(x, CENTER);
+            assert!(
+                glow.iter().all(|&c| c >= 250),
+                "the blurred light is white at ({x}, {CENTER}): {glow:?}"
+            );
+        }
     }
 }

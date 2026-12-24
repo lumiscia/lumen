@@ -1129,7 +1129,7 @@ impl RenderError {
         Self::evaluating_kind(crate::node::Node::id(node), node.kind_name(), details)
     }
 
-    fn evaluating_kind(
+    pub(crate) fn evaluating_kind(
         node_id: NodeId,
         node_kind: &'static str,
         details: impl Into<String>,

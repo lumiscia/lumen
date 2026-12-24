@@ -10,8 +10,8 @@ use super::collect::particles_programs;
 use super::render::{catcher_programs, lens_programs, light_programs};
 use super::{
     Camera3d, Extrude3d, ImagePlane3d, Instance3d, Lathe3d, Light3d, MASKED_CATCHER, Material3d,
-    MaterialAlphaModeDelegate, Merge3d, Model3d, PROJECTOR_WITHOUT_TEXTURE, Particles3d, Shape3d,
-    TEXTURE_WITHOUT_MATERIAL, Text3d, Text3dParams,
+    MaterialAlphaModeDelegate, Merge3d, Model3d, PROJECTOR_WITHOUT_TEXTURE, Particles3d,
+    SHADED_CATCHER, Shape3d, TEXTURE_WITHOUT_MATERIAL, Text3d, Text3dParams,
 };
 use crate::{
     error::{LumenError, RenderError},
@@ -54,13 +54,25 @@ impl RecordNode for Material3d {
         Err(not_a_raster::<Material3d>(self.id))
     }
 
-    fn literal_param_errors(&self) -> Vec<(&'static str, String)> {
-        match (&self.params.alpha_mode, &self.params.shadow_catcher) {
-            (MaterialAlphaModeDelegate::Mask, Deferred::Value(true)) => {
-                vec![("alpha_mode", MASKED_CATCHER.to_string())]
-            }
-            _ => Vec::new(),
+    // A surface shader may read the time.
+    fn staticness(&self, reads_frame: bool) -> Staticness {
+        match self.shared {
+            Some(_) => Staticness::Never,
+            None => held(reads_frame),
         }
+    }
+
+    fn literal_param_errors(&self) -> Vec<(&'static str, String)> {
+        let mut errors = Vec::new();
+        if let Deferred::Value(true) = self.params.shadow_catcher {
+            if let MaterialAlphaModeDelegate::Mask = self.params.alpha_mode {
+                errors.push(("alpha_mode", MASKED_CATCHER.to_string()));
+            }
+            if !matches!(&self.params.shader, Deferred::Value(shader) if shader.trim().is_empty()) {
+                errors.push(("shader", SHADED_CATCHER.to_string()));
+            }
+        }
+        errors
     }
 
     fn unwired_input_param_errors(&self) -> Vec<(&'static str, String)> {
