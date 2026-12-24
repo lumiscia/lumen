@@ -3119,6 +3119,15 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
  * `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
  * `projector`; an `image_plane_3d` shows its own source and fails with either.
  * 
+ * `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+ * texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+ * they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+ * `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+ * writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+ * The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+ * `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+ * image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
+ * 
  * A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
  * would choose it, in place of texture coordinates, so it shows on any object but an image
  * plane, `instance_3d` copies included. Each point of the surface takes the texel the projector
@@ -3162,8 +3171,13 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
     readonly double_sided?: ExpressionValue<boolean>;
     /** Light the surface gives off on its own, as a multiple of its base colour. */
     readonly emissive?: ExpressionValue<number>;
-    /** 0 is a dielectric such as plastic, 1 a bare metal. */
+    /**
+     * 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a
+     * map does nothing at the default of 0: set this to 1 to let the map decide.
+     */
     readonly metallic?: ExpressionValue<number>;
+    /** How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says. */
+    readonly normal_scale?: ExpressionValue<number>;
     /**
      * Opacity multiplier. With `alpha_mode` `blend`, anything below 1 is drawn blended, after
      * opaque objects.
@@ -3176,11 +3190,14 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
     readonly projector_occlusion?: ExpressionValue<boolean>;
     /** Darkens where shadows fall on it. An unlit surface shows them as `unlit_shadows` says. */
     readonly receive_shadows?: ExpressionValue<boolean>;
-    /** 0 is a mirror finish, 1 fully diffuse. */
+    /**
+     * 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to
+     * let the map decide.
+     */
     readonly roughness?: ExpressionValue<number>;
     /**
-     * How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each
-     * pixel the one texel under it at any size, for pixel art.
+     * How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest`
+     * gives each pixel the one texel under it at any size, for pixel art.
      */
     readonly sampling?: ExpressionValue<RasterSampling>;
     /**
@@ -4859,7 +4876,7 @@ export interface NodeInputPortNameByKind {
   readonly "lens_distortion": "source";
   readonly "levels": "source";
   readonly "light_3d": never;
-  readonly "material_3d": "projector" | "texture";
+  readonly "material_3d": "metallic_map" | "normal_map" | "projector" | "roughness_map" | "texture";
   readonly "media_in": never;
   readonly "media_output": "source";
   readonly "merge": "base" | "mask" | "overlay";
@@ -5131,7 +5148,7 @@ export interface NodeInputPortKindByKind {
   readonly "lens_distortion": { readonly "source": "raster" };
   readonly "levels": { readonly "source": "raster" };
   readonly "light_3d": {};
-  readonly "material_3d": { readonly "texture": "raster"; readonly "projector": "scene" };
+  readonly "material_3d": { readonly "texture": "raster"; readonly "projector": "scene"; readonly "roughness_map": "raster"; readonly "metallic_map": "raster"; readonly "normal_map": "raster" };
   readonly "media_in": {};
   readonly "media_output": { readonly "source": "raster" };
   readonly "merge": { readonly "base": "raster"; readonly "overlay": "raster"; readonly "mask": "raster" };
@@ -5735,6 +5752,15 @@ export const nodeInputPorts = {
    * `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
    * `projector`; an `image_plane_3d` shows its own source and fails with either.
    * 
+   * `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+   * texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+   * they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+   * `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+   * writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+   * The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+   * `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+   * image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
+   * 
    * A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
    * would choose it, in place of texture coordinates, so it shows on any object but an image
    * plane, `instance_3d` copies included. Each point of the surface takes the texel the projector
@@ -5750,7 +5776,7 @@ export const nodeInputPorts = {
    * material is unlit and double-sided, with the opaque objects so it orders correctly where cards
    * cross. As a glTF `MASK` material does, it shows only the texels that reach `alpha_cutoff`.
    */
-  "material_3d": { "texture": { kind: "raster", optional: true, variadic: false }, "projector": { kind: "scene", optional: true, variadic: false } },
+  "material_3d": { "texture": { kind: "raster", optional: true, variadic: false }, "projector": { kind: "scene", optional: true, variadic: false }, "roughness_map": { kind: "raster", optional: true, variadic: false }, "metallic_map": { kind: "raster", optional: true, variadic: false }, "normal_map": { kind: "raster", optional: true, variadic: false } },
   /** Binds an external image or video frame as a GPU texture. */
   "media_in": {},
   /**

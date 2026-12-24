@@ -107,12 +107,17 @@ pub struct Material3dParams {
     /// plane.
     #[meta(role = "color")]
     pub color: [u8; 4],
-    /// 0 is a dielectric such as plastic, 1 a bare metal.
+    /// 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a
+    /// map does nothing at the default of 0: set this to 1 to let the map decide.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub metallic: f64,
-    /// 0 is a mirror finish, 1 fully diffuse.
+    /// 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to
+    /// let the map decide.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub roughness: f64,
+    /// How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says.
+    #[meta(step = 0.1)]
+    pub normal_scale: f64,
     /// Light the surface gives off on its own, as a multiple of its base colour.
     #[meta(min = 0, step = 0.1)]
     pub emissive: f64,
@@ -158,8 +163,8 @@ pub struct Material3dParams {
     /// footage behind it.
     #[meta()]
     pub shadow_catcher: bool,
-    /// How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each
-    /// pixel the one texel under it at any size, for pixel art.
+    /// How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest`
+    /// gives each pixel the one texel under it at any size, for pixel art.
     #[meta()]
     pub sampling: RasterSampling,
     /// With a `projector` wired, surfaces the projector can't see, behind surfaces that cast
@@ -174,6 +179,7 @@ impl Default for Material3dParams {
             color: [255, 255, 255, 255],
             metallic: 0.0,
             roughness: 0.5,
+            normal_scale: 1.0,
             emissive: 0.0,
             opacity: 1.0,
             alpha_mode: MaterialAlphaMode::Blend,
@@ -214,6 +220,15 @@ impl Material3dParams {
 /// `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
 /// `projector`; an `image_plane_3d` shows its own source and fails with either.
 ///
+/// `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+/// texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+/// they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+/// `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+/// writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+/// The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+/// `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+/// image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
+///
 /// A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
 /// would choose it, in place of texture coordinates, so it shows on any object but an image
 /// plane, `instance_3d` copies included. Each point of the surface takes the texel the projector
@@ -245,6 +260,26 @@ pub struct Material3d {
     /// A scene whose camera projects `texture` onto the surfaces, usually a `camera_3d` alone.
     #[input(scene, optional)]
     pub projector: Option<OutputRef>,
+    /// Its red multiplies `roughness`: black is a mirror finish, white leaves `roughness` as it is.
+    #[input(raster, optional)]
+    pub roughness_map: Option<OutputRef>,
+    /// Its red multiplies `metallic`, which is 0 by default, so set `metallic` to 1 to use it.
+    #[input(raster, optional)]
+    pub metallic_map: Option<OutputRef>,
+    /// Tangent-space normals as a glTF normal map holds them, green pointing up the image.
+    #[input(raster, optional)]
+    pub normal_map: Option<OutputRef>,
+}
+
+impl Material3d {
+    /// The maps wired in, by input name.
+    fn maps(&self) -> [(&'static str, Option<OutputRef>); 3] {
+        [
+            ("roughness_map", self.roughness_map),
+            ("metallic_map", self.metallic_map),
+            ("normal_map", self.normal_map),
+        ]
+    }
 }
 
 /// Why a shadow catcher can't be masked.

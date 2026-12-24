@@ -22,7 +22,7 @@ use lumen_3d::model::{
 };
 use lumen_3d::{
     Blending, Bounds, BoxFace, Camera, Light, LightKind, MAX_SCENE_NODES, Maps, Mesh, Object,
-    Primitive, Projector, Scene, Shadow, Surface, Transform,
+    Primitive, Projector, RasterMaps, Scene, Shadow, Surface, Transform,
 };
 use lumen_gpu::{BufRef, Recorder, TexRef, wgpu};
 
@@ -720,6 +720,7 @@ fn model_surface(
         nearest: false,
         // Reading checked that every map names one of the model's textures.
         maps: material.maps.map(|&texture| textures[texture]),
+        raster_maps: RasterMaps::default(),
         map_uvs: material.map_uvs,
         vertex_colors: primitive.vertex_colors,
         metallic: material.metallic,
@@ -1023,7 +1024,7 @@ impl Collected {
     }
 
     /// The surface `material`, wired into `object` and evaluated to `params`, gives it, with the
-    /// material's texture as `shows` allows; a texture it can't show fails.
+    /// material's texture and maps as `shows` allows; a texture or map it can't show fails.
     fn wired_surface<N: crate::node::JsonNode>(
         &mut self,
         cx: &mut FrameCx<'_>,
@@ -1034,46 +1035,80 @@ impl Collected {
     ) -> crate::Result<Surface<TexRef>> {
         let material_id = material.id;
         let mut surface = surface::<super::Material3d>(material_id, params)?;
-        let Some(texture) = material.texture else {
-            if material.projector.is_some() {
-                return Err(RenderError::evaluating::<super::Material3d>(
-                    material_id,
-                    PROJECTOR_WITHOUT_TEXTURE,
-                )
-                .into());
-            }
-            return Ok(surface);
-        };
+        if material.texture.is_none() && material.projector.is_some() {
+            return Err(RenderError::evaluating::<super::Material3d>(
+                material_id,
+                PROJECTOR_WITHOUT_TEXTURE,
+            )
+            .into());
+        }
+        let texture = material.texture.map(|_| "texture");
+        // Maps read the object's own texture coordinates, which a projector doesn't give it.
+        let map = material
+            .maps()
+            .into_iter()
+            .find_map(|(name, map)| map.map(|_| name));
         let refused = match (shows, material.projector) {
-            (Shows::Source, _) => Some(format!(
-                "{} shows its `source`, so it can't show the `texture` of material_3d node \
-                 {material_id}",
-                N::KIND
-            )),
-            (Shows::Projected, None) => Some(format!(
+            (Shows::Source, _) => texture.or(map).map(|input| {
+                format!(
+                    "{} shows its `source`, so it can't show the `{input}` of material_3d node \
+                     {material_id}",
+                    N::KIND
+                )
+            }),
+            (Shows::Projected, None) if texture.is_some() => Some(format!(
                 "{} can't show the `texture` of material_3d node {material_id}; only a shape_3d \
                  or a model_3d shows one, or any object when the material has a `projector`",
                 N::KIND
             )),
-            _ => None,
+            (Shows::Projected, _) => map.map(|input| {
+                format!(
+                    "{} can't show the `{input}` of material_3d node {material_id}; only a \
+                     shape_3d or a model_3d shows one",
+                    N::KIND
+                )
+            }),
+            (Shows::Texture, _) => None,
         };
         if let Some(details) = refused {
             return Err(RenderError::evaluating::<N>(object, details).into());
         }
-        let raster = cx.input_native(texture)?;
-        self.rasters.push((texture, raster));
-        surface.texture = Some(raster.tex);
-        surface.nearest = params.sampling == RasterSampling::Nearest;
-        if let Some(projector) = material.projector {
-            surface.projector = Some(projector_of::<super::Material3d>(
-                cx,
-                material_id,
-                projector,
-                params.projector_occlusion,
-                &raster,
-            )?);
+        if let Some(texture) = material.texture {
+            let raster = self.raster_input(cx, texture)?;
+            surface.texture = Some(raster.tex);
+            if let Some(projector) = material.projector {
+                surface.projector = Some(projector_of::<super::Material3d>(
+                    cx,
+                    material_id,
+                    projector,
+                    params.projector_occlusion,
+                    &raster,
+                )?);
+            }
         }
+        if !params.unlit {
+            let mut map = |input: Option<OutputRef>| {
+                input
+                    .map(|input| self.raster_input(cx, input).map(|raster| raster.tex))
+                    .transpose()
+            };
+            surface.raster_maps = RasterMaps {
+                roughness: map(material.roughness_map)?,
+                metallic: map(material.metallic_map)?,
+                normal: map(material.normal_map)?,
+            };
+            surface.normal_scale = params.normal_scale as f32;
+        }
+        surface.nearest = params.sampling == RasterSampling::Nearest
+            && (surface.texture.is_some() || surface.raster_maps != RasterMaps::default());
         Ok(surface)
+    }
+
+    /// The raster wired into `input`, kept among those the scene shows.
+    fn raster_input(&mut self, cx: &mut FrameCx<'_>, input: OutputRef) -> crate::Result<Raster> {
+        let raster = cx.input_native(input)?;
+        self.rasters.push((input, raster));
+        Ok(raster)
     }
 
     /// Adds `object` once for each of `runs`, drawing the indices the run covers with the run's

@@ -367,6 +367,10 @@ pub(crate) const FLAG_PART: u32 = 65536;
 pub(crate) const FLAG_PROJECTED: u32 = 131072;
 pub(crate) const FLAG_SHEEN_COLOR_MAP: u32 = 262144;
 pub(crate) const FLAG_SHEEN_ROUGHNESS_MAP: u32 = 524288;
+/// The object has a material_3d's roughness, metallic or normal map.
+pub(crate) const FLAG_ROUGHNESS_RASTER: u32 = 1048576;
+pub(crate) const FLAG_METALLIC_RASTER: u32 = 2097152;
+pub(crate) const FLAG_NORMAL_RASTER: u32 = 4194304;
 pub(crate) const LIGHT_DIRECTIONAL: u32 = 0;
 pub(crate) const LIGHT_POINT: u32 = 1;
 pub(crate) const LIGHT_SPOT: u32 = 2;
@@ -786,6 +790,16 @@ fn gpu_object(
             flags |= flag;
         }
     }
+    let rasters = &surface.raster_maps;
+    for (raster, flag) in [
+        (rasters.roughness, FLAG_ROUGHNESS_RASTER),
+        (rasters.metallic, FLAG_METALLIC_RASTER),
+        (rasters.normal, FLAG_NORMAL_RASTER),
+    ] {
+        if raster.is_some() {
+            flags |= flag;
+        }
+    }
     if object.mirrored() != camera_mirrored {
         flags |= FLAG_MIRRORED;
     }
@@ -1169,20 +1183,12 @@ impl Render3d {
                 raster_sampler,
             ));
             bindings.extend_from_slice(&lit_bindings);
-            let maps = &run.key.maps;
-            let all_maps = [
-                (0, maps.base_color),
-                (1, maps.metallic_roughness),
-                (2, maps.normal),
-                (3, maps.emissive),
-                (4, maps.occlusion),
-            ];
+            let maps = map_bindings(cx, &run.key, unread, clamp, |_, _| raster_sampler);
             // Depth and normals read only the maps that cut surfaces out and tilt their normals.
-            let read_maps = all_maps
-                .into_iter()
+            let read_maps = (0..5)
+                .zip(maps)
                 .filter(|&(slot, _)| shaded || slot == 0 || slot == 2);
-            for (slot, map) in read_maps {
-                let (tex, map_sampler) = map_binding(cx, map, unread, clamp);
+            for (slot, (tex, map_sampler)) in read_maps {
                 bindings.push((10 + slot, Res::Tex(tex)));
                 bindings.push((15 + slot, Res::Sampler(map_sampler)));
             }
@@ -1609,27 +1615,17 @@ impl Render3d {
                 lit
             };
             let program = cx.render_program(shader, target, variant)?;
-            let maps = &run.key.maps;
-            let maps = [
-                maps.base_color,
-                maps.metallic_roughness,
-                maps.normal,
-                maps.emissive,
-                maps.occlusion,
-                maps.sheen_color,
-                maps.sheen_roughness,
-            ];
-            let raster_sampler = if run.key.nearest {
-                nearest_sampler(cx)
-            } else if run
-                .key
-                .texture
-                .is_some_and(|texture| mipped.contains(&texture))
-            {
-                mipped_sampler
-            } else {
-                clamp
+            let sampler = |cx: &mut FrameCx<'_>, texture: TexRef| {
+                if run.key.nearest {
+                    nearest_sampler(cx)
+                } else if mipped.contains(&texture) {
+                    mipped_sampler
+                } else {
+                    clamp
+                }
             };
+            let raster_sampler = sampler(cx, run.key.texture.unwrap_or(unread));
+            let maps = map_bindings(cx, &run.key, unread, clamp, sampler);
             let mut bindings = vec![
                 (0, globals),
                 (4, lights),
@@ -1650,8 +1646,7 @@ impl Render3d {
             ));
             // The first five maps bind their textures from 10 and samplers from 15, and the
             // sheen's from 32 and 34.
-            for (slot, map) in (0..).zip(maps) {
-                let (texture, sampler) = map_binding(cx, map, unread, clamp);
+            for (slot, (texture, sampler)) in (0..).zip(maps) {
                 let (texture_binding, sampler_binding) = match slot {
                     0..5 => (10 + slot, 15 + slot),
                     _ => (27 + slot, 29 + slot),
@@ -2333,6 +2328,41 @@ fn map_binding(
     }
 }
 
+/// The texture and sampler of each of `key`'s map slots, or `unread` and `clamp` for an empty one.
+/// A material_3d's raster maps take the slots of the glTF metallic-roughness, normal and occlusion
+/// maps, which it never has, read with `raster_sampler` as its texture is: roughness, normals and
+/// metalness.
+fn map_bindings(
+    cx: &mut FrameCx<'_>,
+    key: &DrawKey<GpuMesh, TexRef>,
+    unread: TexRef,
+    clamp: lumen_gpu::SamplerRef,
+    mut raster_sampler: impl FnMut(&mut FrameCx<'_>, TexRef) -> lumen_gpu::SamplerRef,
+) -> [(TexRef, lumen_gpu::SamplerRef); MAP_SLOTS] {
+    let maps = &key.maps;
+    let mut slots = [
+        maps.base_color,
+        maps.metallic_roughness,
+        maps.normal,
+        maps.emissive,
+        maps.occlusion,
+        maps.sheen_color,
+        maps.sheen_roughness,
+    ]
+    .map(|map| map_binding(cx, map, unread, clamp));
+    let rasters = &key.raster_maps;
+    for (slot, raster) in [
+        (1, rasters.roughness),
+        (2, rasters.normal),
+        (4, rasters.metallic),
+    ] {
+        if let Some(texture) = raster {
+            slots[slot] = (texture, raster_sampler(cx, texture));
+        }
+    }
+    slots
+}
+
 /// The sampler a run reads its raster with outside the colour pass: `clamp`, or the nearest
 /// sampler for a raster shown unfiltered.
 fn plain_raster_sampler(
@@ -2415,36 +2445,44 @@ fn mip_rasters(
         .iter()
         .map(|&(node, raster)| (raster.tex, (node, raster)))
         .collect();
-    if collected
-        .scene
-        .objects
-        .iter()
-        .any(|object| object.surface.texture.is_some() && Some(object.mesh) != collected.quad)
-    {
+    let rasters_of = |surface: &lumen_3d::Surface<TexRef>| {
+        surface
+            .texture
+            .into_iter()
+            .chain(surface.raster_maps.iter())
+    };
+    if collected.scene.objects.iter().any(|object| {
+        rasters_of(&object.surface).next().is_some() && Some(object.mesh) != collected.quad
+    }) {
         collected.place_bounds();
     }
     // The most texels of each raster any object shows in a pixel.
     let mut worst: std::collections::HashMap<TexRef, f32> = Default::default();
-    for object in &collected.scene.objects {
-        let Some(tex) = object.surface.texture.filter(|_| !object.surface.nearest) else {
-            continue;
-        };
-        let Some(&(_, raster)) = rasters.get(&tex) else {
-            continue;
-        };
-        let size = raster.domain.storage_size;
-        // A shape's or model's surface can stretch a raster across any form, so a texel's
-        // footprint isn't known from the object's bounds: its raster gets all its levels wherever
-        // it is in view.
-        let shown = if Some(object.mesh) == collected.quad {
-            mips::plane_texels_per_pixel(&object.world, &view_proj, size, target)
-        } else {
-            (mips::model_raster_is_mipped(size) && mips::bounds_in_view(&object.bounds, &view_proj))
+    for object in collected
+        .scene
+        .objects
+        .iter()
+        .filter(|object| !object.surface.nearest)
+    {
+        for tex in rasters_of(&object.surface) {
+            let Some(&(_, raster)) = rasters.get(&tex) else {
+                continue;
+            };
+            let size = raster.domain.storage_size;
+            // A shape's or model's surface can stretch a raster across any form, so a texel's
+            // footprint isn't known from the object's bounds: its raster gets all its levels
+            // wherever it is in view.
+            let shown = if Some(object.mesh) == collected.quad {
+                mips::plane_texels_per_pixel(&object.world, &view_proj, size, target)
+            } else {
+                (mips::model_raster_is_mipped(size)
+                    && mips::bounds_in_view(&object.bounds, &view_proj))
                 .then_some(f32::INFINITY)
-        };
-        if let Some(shown) = shown {
-            let worst = worst.entry(tex).or_insert(shown);
-            *worst = worst.max(shown);
+            };
+            if let Some(shown) = shown {
+                let worst = worst.entry(tex).or_insert(shown);
+                *worst = worst.max(shown);
+            }
         }
     }
     let mut made = std::collections::HashMap::new();
@@ -2460,12 +2498,11 @@ fn mip_rasters(
             );
         }
     }
+    let mipped = |texture: TexRef| made.get(&texture).copied().unwrap_or(texture);
     for object in &mut collected.scene.objects {
-        if let Some(texture) = object.surface.texture.as_mut()
-            && let Some(&mipped) = made.get(texture)
-        {
-            *texture = mipped;
-        }
+        let surface = &mut object.surface;
+        surface.texture = surface.texture.map(mipped);
+        surface.raster_maps = surface.raster_maps.map(mipped);
     }
     Ok(made.into_values().collect())
 }

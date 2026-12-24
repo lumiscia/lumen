@@ -10,8 +10,8 @@ use lumen_engine::{
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    GroundView, Quad, SIZE, declaring, fox, fox_media, light, material, merge, model, model_glb,
-    ortho, texel_png, with_material,
+    GroundView, Quad, SIZE, declaring, fox, fox_media, image, light, material, merge, model,
+    model_glb, ortho, plate, texel_png, with_material,
 };
 use crate::support::{Frame, Scene, TestMedia, gpu, render, render_working_space};
 
@@ -349,21 +349,35 @@ fn normal_output_is_the_normal_a_normal_map_tilts_the_surface_to() {
             quad(0.3, 1, [lean, 0.0, lean]),
         ],
     );
+    // Below them, a shape whose material_3d's normal map, an image, leans it towards +X on the
+    // left and up on the right.
+    let media = image(|x, _| match x < 32 {
+        true => [218, 128, 218, 255],
+        false => [128, 218, 218, 255],
+    });
     let nodes = vec![
         model(1, json!({ "source": "card.glb" })),
         ortho(2, json!({})),
-        merge(3, &[1, 2], json!({})),
+        plate(4),
+        material(5, json!({})),
+        with_material(facing(6, [0.0, -1.4, 0.0], [1.2, 1.2], json!({})), 5),
+        merge(3, &[1, 2, 6], json!({})),
     ];
-    let normals = frame(
-        output(json!({ "output": "normal" }), nodes),
-        &TestMedia::default().model("card.glb", glb),
-    );
-    let expected = encoded(Vec3::new(lean, 0.0, lean));
-    for x in [14, 46] {
-        let pixel = normals.pixel(x, 32);
+    let mut scene = output(json!({ "output": "normal" }), nodes);
+    scene = scene.connect([json!({ "from_node": 4, "to_node": 5, "to_port": "normal_map" })]);
+    let normals = frame(scene, &media.model("card.glb", glb));
+    let right = encoded(Vec3::new(lean, 0.0, lean));
+    let up = encoded(Vec3::new(0.0, lean, lean));
+    for ((x, y), expected) in [
+        ((14, 32), right),
+        ((46, 32), right),
+        ((26, 54), right),
+        ((38, 54), up),
+    ] {
+        let pixel = normals.pixel(x, y);
         assert!(
             pixel[3] == 255 && (0..3).all(|c| pixel[c].abs_diff(expected[c]) <= 3),
-            "({x}, 32): expected {expected:?}, got {pixel:?}"
+            "({x}, {y}): expected {expected:?}, got {pixel:?}"
         );
     }
 }

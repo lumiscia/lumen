@@ -7,9 +7,9 @@ use lumen_engine::{
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    CENTER, SIZE, covered, environment_file, flat, fox, fox_media, framed, image, listed, lit_by,
-    material, merge, model, plane, plate, quads, render_3d, render_3d_with, sphere, unlit,
-    with_material,
+    CENTER, SIZE, covered, environment_file, every_pixel, flat, fox, fox_media, framed, image,
+    listed, lit_by, material, merge, model, plane, plate, quads, render_3d, render_3d_with, sphere,
+    unlit, with_material,
 };
 use crate::support::{
     BLUE, CLEAR, Case, Expect, Frame, GREEN, RED, Scene, TestMedia, check, frame_of, gpu, render,
@@ -635,6 +635,53 @@ fn a_sphere_wraps_its_materials_texture_from_minus_z_with_its_top_row_at_the_pol
         "right of the middle"
     );
     assert_eq!(frame.pixel(CENTER, CENTER - 15), BLUE, "near the top pole");
+}
+
+#[test]
+fn a_material_3ds_roughness_and_metallic_maps_multiply_them_by_the_red_a_hex_colour_writes() {
+    // `#808080` reads 128/255 in either blend space, so maps of it multiplying a `roughness` and
+    // `metallic` of 1 light the sphere as those params set to 128/255 do.
+    let half = 128.0 / 255.0;
+    let media = image(|_, _| [128, 128, 128, 255]);
+    let sphere_of = |params: Value, mapped: bool, blend_space: &str| {
+        let mut nodes = sphere(params);
+        if mapped {
+            nodes.insert(0, plate(10));
+            nodes[1]["in"] = json!({ "roughness_map": 10, "metallic_map": 10 });
+        }
+        let mut scene = render_3d(nodes);
+        scene.0["blend_space"] = json!(blend_space);
+        frame_of(scene, &media)
+    };
+    let differ = |a: &Frame, b: &Frame| {
+        every_pixel()
+            .map(|(x, y)| {
+                (0..4)
+                    .map(|c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c]))
+                    .max()
+            })
+            .max()
+            .flatten()
+            .unwrap_or(0)
+    };
+    for blend_space in ["linear", "srgb"] {
+        let full = json!({ "metallic": 1, "roughness": 1 });
+        let mapped = sphere_of(full.clone(), true, blend_space);
+        let set = sphere_of(
+            json!({ "metallic": half, "roughness": half }),
+            false,
+            blend_space,
+        );
+        assert!(
+            differ(&mapped, &set) <= 2,
+            "{blend_space}: mapped and set differ"
+        );
+        let unmapped = sphere_of(full, false, blend_space);
+        assert!(
+            differ(&mapped, &unmapped) > 20,
+            "{blend_space}: the maps change the sphere"
+        );
+    }
 }
 
 #[test]
