@@ -65,7 +65,7 @@ use crate::{
     },
 };
 
-use crate::gpu::frame_graph::{ComputeProgram, ShaderKey, Staticness, dispatch_for};
+use crate::gpu::frame_graph::{ComputeProgram, ShaderKey, Staticness, dispatch_for, held};
 
 /// What a `shader` value starts with to name an entry of the composition's `shaders`.
 pub(crate) const SHADER_PREFIX: &str = "shader:";
@@ -157,7 +157,8 @@ pub struct WgslShaderParams {
     /// Its entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude
     /// provides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`,
     /// `render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and
-    /// `camera_position`. A source is at most 262144 bytes (256 KiB).
+    /// `camera_position`. A source is at most 262144 bytes (256 KiB). A literal source that can't
+    /// read `time` or `frame` is drawn once while its inputs and uniforms hold still.
     #[meta(
         name = "Shader source",
         format = "wgsl",
@@ -204,6 +205,9 @@ pub(crate) struct SharedShader {
     id: u64,
     source: Arc<str>,
     interface: Arc<ShaderInterface>,
+    /// Whether the shader can read `lumen.time` or `lumen.frame`, so that its output can change
+    /// with nothing else changing. A build that can't parse the shader says it can.
+    reads_time: bool,
 }
 
 impl SharedShader {
@@ -224,10 +228,15 @@ impl SharedShader {
 
     fn new(source: Arc<str>, interface: ShaderInterface) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let reads_time = super::wgsl_compile::reads_time(&interface.assemble(&source, 1));
+        #[cfg(target_arch = "wasm32")]
+        let reads_time = true;
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             source,
             interface: Arc::new(interface),
+            reads_time,
         })
     }
 }
@@ -1549,9 +1558,12 @@ impl crate::gpu::frame_graph::RecordNode for WgslShader {
         })
     }
 
-    // Shaders see the built-in time.
-    fn staticness(&self, _: bool) -> Staticness {
-        Staticness::Never
+    // A shader that can read the time changes with it; so does one an expression picks.
+    fn staticness(&self, reads_frame: bool) -> Staticness {
+        match (&self.params.shader, &self.shared) {
+            (Deferred::Value(_), Some(shared)) if !shared.reads_time => held(reads_frame),
+            _ => Staticness::Never,
+        }
     }
 
     fn unwired_input_param_errors(&self) -> Vec<(&'static str, String)> {

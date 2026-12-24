@@ -1,9 +1,11 @@
 //! Compiles a `wgsl_shader`'s source as a native renderer does, so loading reports a shader that
 //! doesn't compile. The browser build leaves this to the browser's WebGPU.
 
+use std::collections::HashMap;
+
 use naga::{
-    AddressSpace, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage, Span, StorageAccess,
-    StorageFormat, TypeInner,
+    AddressSpace, Expression, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage, Span,
+    StorageAccess, StorageFormat, TypeInner,
     front::wgsl::Frontend,
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
@@ -14,6 +16,64 @@ use naga::{
 pub(super) fn problem(assembled: &str, source: &str) -> Option<String> {
     lumen_gpu::on_shader_compile_stack(|| compile_problem(assembled, source))
         .unwrap_or_else(|error| Some(format!("could not start compiling the shader: {error}")))
+}
+
+/// Whether the shader `assembled` can read `lumen.time` or `lumen.frame`, the only members of the
+/// prelude's `lumen` global that change by themselves. It can't only if every use of `lumen` in
+/// the module is a direct access to one of its other members; any other use, such as loading the
+/// whole struct, counts as a read. A shader that doesn't compile counts as one too.
+pub(super) fn reads_time(assembled: &str) -> bool {
+    lumen_gpu::on_shader_compile_stack(|| module_reads_time(assembled)).unwrap_or(true)
+}
+
+fn module_reads_time(assembled: &str) -> bool {
+    let Ok(module) = Frontend::new().parse(assembled) else {
+        return true;
+    };
+    let Ok(info) = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)
+    else {
+        return true;
+    };
+    let Some((lumen, var)) = module
+        .global_variables
+        .iter()
+        .find(|(_, var)| var.name.as_deref() == Some("lumen"))
+    else {
+        return true;
+    };
+    let TypeInner::Struct { members, .. } = &module.types[var.ty].inner else {
+        return true;
+    };
+    let still = |index: u32| {
+        members
+            .get(index as usize)
+            .is_some_and(|member| !matches!(member.name.as_deref(), Some("time" | "frame")))
+    };
+    let entries = module
+        .entry_points
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (&entry.function, info.get_entry_point(index)));
+    let functions = module
+        .functions
+        .iter()
+        .map(|(handle, function)| (function, &info[handle]));
+    functions.chain(entries).any(|(function, info)| {
+        // Each reference to the global that isn't an access to a still member is a read, and the
+        // validator counts every reference.
+        let mut still_accesses: HashMap<_, usize> = HashMap::new();
+        for (_, expression) in function.expressions.iter() {
+            if let Expression::AccessIndex { base, index } = expression
+                && still(*index)
+            {
+                *still_accesses.entry(*base).or_default() += 1;
+            }
+        }
+        function.expressions.iter().any(|(handle, expression)| {
+            matches!(expression, Expression::GlobalVariable(global) if *global == lumen)
+                && info[handle].ref_count != still_accesses.get(&handle).copied().unwrap_or(0)
+        })
+    })
 }
 
 fn compile_problem(assembled: &str, source: &str) -> Option<String> {

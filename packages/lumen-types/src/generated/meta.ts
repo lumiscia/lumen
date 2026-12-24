@@ -4503,7 +4503,8 @@ export interface WgslShaderNode extends CompositionNodeBase<"wgsl_shader"> {
      * Its entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude
      * provides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`,
      * `render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and
-     * `camera_position`. A source is at most 262144 bytes (256 KiB).
+     * `camera_position`. A source is at most 262144 bytes (256 KiB). A literal source that can't
+     * read `time` or `frame` is drawn once while its inputs and uniforms hold still.
      */
     readonly shader?: ExpressionValue<string>;
     /**
