@@ -91,7 +91,7 @@ const SWEEP_FRAMES: u64 = 60;
 /// Programs built from runtime shader source that stay cached.
 const MAX_DYNAMIC_PROGRAMS: usize = 64;
 /// Most bindings a pass can have.
-pub const MAX_PASS_BINDINGS: usize = 36;
+pub const MAX_PASS_BINDINGS: usize = 38;
 const BUMP_ALIGNMENT: u32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -326,6 +326,8 @@ pub struct Recorder {
     /// Programs of `'static` shaders by their source. A `'static` shader isn't guaranteed one
     /// address, so a second key for the same program finds it here.
     static_shaders: foldhash::HashMap<&'static str, StaticShader>,
+    /// The modules of runtime sources that render programs are built from, by the sources' hash.
+    dynamic_modules: foldhash::HashMap<u64, wgpu::ShaderModule>,
     /// Whether program misses queue into `pending_programs` to compile in parallel at
     /// [`Self::finish_program_batch`].
     batching_programs: bool,
@@ -386,6 +388,7 @@ impl Recorder {
             programs: Vec::new(),
             program_keys: foldhash::HashMap::default(),
             static_shaders: foldhash::HashMap::default(),
+            dynamic_modules: foldhash::HashMap::default(),
             batching_programs: false,
             pending_programs: Vec::new(),
             overrides: &[],
