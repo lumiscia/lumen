@@ -441,15 +441,22 @@ fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
         ]
     };
     let gpu = gpu();
-    // Through an open lens, the plane's colours are drawn apart from the light. A rect light's
-    // scene builds the programs that shade it in their place.
+    // Through an open lens, the plane's colours are drawn apart from the light. Lit outputs of a
+    // rect light's scene build the programs that shade it in their place.
     let sun = json!({ "light": "directional", "rotation": [-60, 0, 0], "cast_shadows": true });
     let rect = json!({ "light": "rect", "position": [0, 3, 2], "rotation": [-60, 0, 0],
                        "intensity": 20, "cast_shadows": true });
-    let cases = [(json!({}), &sun), (json!({ "f_stop": 2 }), &sun)];
-    let rect_cases = [(json!({}), &rect), (json!({ "f_stop": 2 }), &rect)];
-    for (camera, lamp) in cases.into_iter().chain(rect_cases) {
-        let composition = Composition::from(render_3d(nodes(camera, lamp.clone())).frames(2));
+    let lens = json!({ "f_stop": 2 });
+    for (camera, lamp, output) in [
+        (json!({}), &sun, "color"),
+        (lens.clone(), &sun, "color"),
+        (json!({}), &rect, "color"),
+        (lens, &rect, "color"),
+        (json!({}), &rect, "light"),
+        (json!({}), &rect, "albedo"),
+    ] {
+        let scene = render_3d_with(json!({ "output": output }), nodes(camera, lamp.clone()));
+        let composition = Composition::from(scene.frames(2));
         let mut renderer = gpu.renderer();
         renderer.compile(&composition).expect("the scene compiles");
         let compiled = renderer.created_program_count();
@@ -459,7 +466,11 @@ fn compiling_reaches_the_programs_of_a_planes_source_through_the_scene_nodes() {
             render(&mut renderer, &composition, frame, &TestMedia::default());
         }
 
-        assert_eq!(renderer.created_program_count(), compiled);
+        assert_eq!(
+            renderer.created_program_count(),
+            compiled,
+            "{lamp}, {output}"
+        );
     }
 
     // A scene that shows its environment map behind it.

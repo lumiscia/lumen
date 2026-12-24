@@ -238,7 +238,7 @@ impl RecordNode for Model3d {
 
 impl RecordNode for Camera3d {
     fn programs(&self, programs: &mut Programs<'_>) -> crate::Result<()> {
-        lens_programs(self, programs)
+        lens_programs(self, false, programs)
     }
 
     fn record(&self, _: &mut FrameCx<'_>) -> crate::Result<Raster> {

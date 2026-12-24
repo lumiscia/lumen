@@ -1169,8 +1169,9 @@ fn shadow_light(world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, pixel: vec2<f32
 // half a turn apart. Summed over the edges of a polygon wound clockwise as the point sees it, and
 // over 2π, its component along a normal is the polygon's form factor.
 fn edge_form(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
-    let cosine = clamp(dot(a, b), -0.9999, 0.9999);
-    return cross(a, b) * (acos(cosine) / sqrt(1.0 - cosine * cosine));
+    let across = cross(a, b);
+    let sine = length(across);
+    return across * (atan2(sine, dot(a, b)) / max(sine, 1e-7));
 }
 
 // `v` at unit length, or zero for zero.
@@ -1178,54 +1179,60 @@ fn direction(v: vec3<f32>) -> vec3<f32> {
     return v * inverseSqrt(max(dot(v, v), 1e-30));
 }
 
-// The vector form factor of the quad with corners `p` around the point, wound clockwise as the
-// point sees them, clipped to the half of the world `n` faces. Along `n` it is the form factor,
-// the fraction of light from all around a diffuse surface facing `n` that the quad sends, exactly;
-// it is negative from the quad's back.
-fn quad_form(p: array<vec3<f32>, 4>, n: vec3<f32>) -> vec3<f32> {
-    var to = array<vec3<f32>, 4>();
-    var z = array<f32, 4>();
-    for (var i = 0u; i < 4u; i += 1u) {
-        to[i] = direction(p[i]);
-        z[i] = dot(p[i], n);
-    }
-    var sum = vec3<f32>(0.0);
-    var leaves = vec3<f32>(0.0);
-    var enters = vec3<f32>(0.0);
-    var clipped = false;
-    for (var i = 0u; i < 4u; i += 1u) {
-        let j = (i + 1u) % 4u;
-        if (z[i] > 0.0 && z[j] > 0.0) {
-            sum += edge_form(to[i], to[j]);
-        } else if (z[i] > 0.0) {
-            leaves = direction(mix(p[i], p[j], z[i] / (z[i] - z[j])));
-            clipped = true;
-            sum += edge_form(to[i], leaves);
-        } else if (z[j] > 0.0) {
-            enters = direction(mix(p[i], p[j], z[i] / (z[i] - z[j])));
-            sum += edge_form(enters, to[j]);
+// A flat convex polygon around the point, wound clockwise as the point sees it: a quad, clipped up
+// to twice.
+struct Polygon {
+    corners: array<vec3<f32>, 6>,
+    count: u32,
+}
+
+// The part of `polygon` in the half of the world `n` faces.
+fn above(polygon: Polygon, n: vec3<f32>) -> Polygon {
+    var part = Polygon();
+    for (var i = 0u; i < polygon.count; i += 1u) {
+        let a = polygon.corners[i];
+        let b = polygon.corners[(i + 1u) % polygon.count];
+        let height = vec2<f32>(dot(a, n), dot(b, n));
+        if (height.x > 0.0) {
+            part.corners[part.count] = a;
+            part.count += 1u;
+        }
+        if ((height.x > 0.0) != (height.y > 0.0)) {
+            part.corners[part.count] = mix(a, b, height.x / (height.x - height.y));
+            part.count += 1u;
         }
     }
-    // Along the horizon, from where the quad goes below it to where it comes back.
-    if (clipped) {
-        sum += edge_form(leaves, enters);
+    return part;
+}
+
+// The vector form factor of `polygon`. Along a normal with all of it above its horizon it is the
+// form factor, the fraction of light from all around a diffuse surface facing that way that the
+// polygon sends, exactly; it is negative from the polygon's back.
+fn polygon_form(polygon: Polygon) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < polygon.count; i += 1u) {
+        let next = polygon.corners[(i + 1u) % polygon.count];
+        sum += edge_form(direction(polygon.corners[i]), direction(next));
     }
     return sum / (2.0 * PI);
 }
 
 // The corners of rect `light` around `world`, from its -X -Y corner towards its +X, which is
 // clockwise seen from in front of it.
-fn rect_corners(light: Light, world: vec3<f32>) -> array<vec3<f32>, 4> {
+fn rect_corners(light: Light, world: vec3<f32>) -> Polygon {
     let c = light.position - world;
     let x = light.half_width;
     let y = light.half_height;
-    return array<vec3<f32>, 4>(c - x - y, c + x - y, c + x + y, c - x + y);
+    let unused = vec3<f32>(0.0);
+    return Polygon(array<vec3<f32>, 6>(c - x - y, c + x - y, c + x + y, c - x + y, unused, unused), 4u);
 }
 
 // What a rect light sends to a surface: its radiance, after its range and, where the surface
-// receives them, its shadows, and its vector form factor.
+// receives them, its shadows, the part of it above the surface's horizon, and that part's vector
+// form factor.
 struct RectReceived {
     radiance: vec3<f32>,
+    part: Polygon,
     form: vec3<f32>,
 }
 
@@ -1233,12 +1240,13 @@ struct RectReceived {
 // where the surface `receives` them. It sends none behind it, or to a surface that sees none of
 // it.
 fn rect_received(light: Light, world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, receives: bool, pixel: vec2<f32>) -> RectReceived {
-    let none = RectReceived(vec3<f32>(0.0), vec3<f32>(0.0));
+    let none = RectReceived();
     let to_light = light.position - world;
     if (dot(to_light, light.direction) >= 0.0) {
         return none;
     }
-    let form = quad_form(rect_corners(light, world), n);
+    let part = above(rect_corners(light, world), n);
+    let form = polygon_form(part);
     if (dot(form, n) <= 0.0) {
         return none;
     }
@@ -1251,7 +1259,7 @@ fn rect_received(light: Light, world: vec3<f32>, n: vec3<f32>, face: vec3<f32>, 
     if (receives) {
         radiance *= shadow_visibility(light, world, face, pixel);
     }
-    return RectReceived(radiance, form);
+    return RectReceived(radiance, part, form);
 }
 
 // A rect light as light from one direction that a diffuse surface gets as much of: from the
@@ -1331,9 +1339,11 @@ fn rect_lights(
         if (all(received.radiance == vec3<f32>(0.0))) {
             continue;
         }
-        let c = rect_corners(light, world);
-        let lobe = array<vec3<f32>, 4>(to_lobe * c[0], to_lobe * c[1], to_lobe * c[2], to_lobe * c[3]);
-        let highlight = max(quad_form(lobe, vec3<f32>(0.0, 0.0, 1.0)).z, 0.0);
+        var lobe = received.part;
+        for (var j = 0u; j < lobe.count; j += 1u) {
+            lobe.corners[j] = to_lobe * lobe.corners[j];
+        }
+        let highlight = max(polygon_form(above(lobe, vec3<f32>(0.0, 0.0, 1.0))).z, 0.0);
         let incoming = rect_incoming(received);
         let l = incoming.direction;
         let n_dot_l = max(dot(n, l), 1e-4);

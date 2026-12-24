@@ -339,6 +339,26 @@ fn a_rect_light_on_a_glossy_floor_shows_a_highlight_of_its_extents() {
             assert!(r < 60, "{at:?} is outside the highlight, at {r}");
         }
     }
+
+    // Seen along the floor, a light rising out of it shows only what is above the floor.
+    let glossy = json!({ "id": 1, "type": "shape_3d", "params": {
+        "shape": "plane", "size": [6, 1, 6] } });
+    let rising = vec![
+        material(2, json!({ "metallic": 1, "roughness": 0.1 })),
+        with_material(glossy, 2),
+        light(
+            3,
+            json!({ "light": "rect", "intensity": 4, "width": 0.8, "height": 0.6,
+                    "position": [-1, -0.299, 0], "rotation": [0, -90, 0] }),
+        ),
+        json!({ "id": 4, "type": "camera_3d", "params": {
+            "projection": "orthographic", "ortho_height": 0.02, "position": [4, 0.04, 0],
+            "look_at": true, "target": [0, 0, 0] } }),
+        merge(5, &[1, 3, 4], json!({})),
+    ];
+    let rising = render_3d_with(json!({ "environment": 0 }), rising);
+    let [r, ..] = frame_of(rising, &TestMedia::default()).pixel(CENTER, CENTER);
+    assert!(r < 40, "a millimetre of light shows {r}");
 }
 
 #[test]

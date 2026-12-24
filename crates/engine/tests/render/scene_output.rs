@@ -727,10 +727,10 @@ fn light_is_the_direct_light_after_shadows_and_albedo_the_base_colour() {
 fn a_rect_light_gives_the_irradiance_of_its_form_factor_on_its_side_alone() {
     use std::f32::consts::PI;
     let view = GroundView::WHOLE;
-    // 2 by 1 units, a unit above the ground, its width along X and its height along Z.
-    let rect = |rotation: [f32; 3]| {
+    // 2 by 1 units, of radiance 2.
+    let rect = |view: &GroundView, position: [f32; 3], rotation: [f32; 3]| {
         let params = json!({ "light": "rect", "intensity": 4, "width": 2, "height": 1,
-                             "position": [0, 1, 0], "rotation": rotation });
+                             "position": position, "rotation": rotation });
         let nodes = view.nodes(vec![light(60, params)], json!({ "output": "light" }));
         render_working_space(
             &mut gpu().renderer(),
@@ -750,11 +750,11 @@ fn a_rect_light_gives_the_irradiance_of_its_form_factor_on_its_side_alone() {
         corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)
     };
     let world = |pixel: u32| ((pixel as f32 + 0.5) / SIZE.0 as f32 - 0.5) * view.height;
-    let down = rect([-90.0, 0.0, 0.0]);
+    // A unit above the ground, its width along X and its height along Z.
+    let down = rect(&view, [0.0, 1.0, 0.0], [-90.0, 0.0, 0.0]);
     for (x, z) in [(0.0, 0.0), (0.9, 0.4), (1.6, -0.8)] {
         let (px, py) = view.pixel(x, z);
         let lit = down[(py * SIZE.0 + px) as usize];
-        // Radiance 4 / 2 over the rectangle's area.
         let expected = 2.0 * PI * form_factor(world(px), world(py));
         assert!(
             lit[..3]
@@ -763,9 +763,27 @@ fn a_rect_light_gives_the_irradiance_of_its_form_factor_on_its_side_alone() {
             "under ({x}, {z}): {lit:?}, expected {expected}"
         );
     }
-    let up = rect([90.0, 0.0, 0.0]);
+    let up = rect(&view, [0.0, 1.0, 0.0], [90.0, 0.0, 0.0]);
     assert!(
         up.iter().all(|texel| texel[..3] == [0.0; 3]),
         "a rect light lights nothing behind it"
     );
+
+    // Standing through the ground, a quarter of it above, lighting it right up to its face.
+    let near = GroundView {
+        center: [0.0, 0.0],
+        height: 0.1,
+    };
+    let standing = rect(&near, [0.0, -0.25, 0.0], [0.0; 3]);
+    for distance in [0.002, 0.04] {
+        let (px, py) = near.pixel(0.0, -distance);
+        let lit = standing[(py * SIZE.0 + px) as usize][0];
+        let z = ((py as f32 + 0.5) / SIZE.1 as f32 - 0.5) * near.height;
+        let top = (z * z + 0.25 * 0.25).sqrt();
+        let expected = 2.0 * ((1.0 / -z).atan() - -z / top * (1.0 / top).atan());
+        assert!(
+            (lit - expected).abs() < 0.01 * expected,
+            "{distance} in front: {lit}, expected {expected}"
+        );
+    }
 }

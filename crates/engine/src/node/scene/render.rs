@@ -1321,9 +1321,11 @@ pub(crate) fn light_programs(light: &Light3d, programs: &mut Programs<'_>) -> cr
 
 /// Builds the programs summing the views through `camera`'s lens, and those drawing a view of a
 /// scene with displayed colour and no mattes, shadow catchers included, when its `f_stop` may be
-/// above 0. Views with mattes, masked surfaces and those with a sheen build theirs when first drawn.
+/// above 0. The views are of a scene with rect lights when `rect_lights`. Views with mattes, masked
+/// surfaces and those with a sheen build theirs when first drawn.
 pub(crate) fn lens_programs(
     camera: &super::Camera3d,
+    rect_lights: bool,
     programs: &mut Programs<'_>,
 ) -> crate::Result<()> {
     if lens_may_open(camera) {
@@ -1334,13 +1336,16 @@ pub(crate) fn lens_programs(
         let catchers = [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None]
             .map(|cull| (replace_spec(cull), CATCHER_VARIANT));
         let lit = VARIANTS.map(|(depth, cull)| (spec(depth, cull), 0));
-        for (target, variant) in lit.into_iter().chain(catchers) {
-            let target = RenderTargetSpec {
-                extra_targets,
-                ..target
-            };
-            programs.render(split, target, variant)?;
-        }
+        programs.lit(rect_lights, |programs| {
+            for (target, variant) in lit.into_iter().chain(catchers) {
+                let target = RenderTargetSpec {
+                    extra_targets,
+                    ..target
+                };
+                programs.render(split, target, variant)?;
+            }
+            Ok(())
+        })?;
         programs.render(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?;
     }
     Ok(())
@@ -1413,6 +1418,15 @@ impl<'a> SceneNodes<'a> {
         nodes
     }
 
+    /// Whether `output`'s programs shade rect lights.
+    fn lights_rects(&self, output: Render3dOutput) -> bool {
+        self.rect_lights
+            && !matches!(
+                output,
+                Render3dOutput::Depth | Render3dOutput::Normal | Render3dOutput::Albedo
+            )
+    }
+
     fn lens(&self) -> bool {
         self.cameras.iter().any(|camera| lens_may_open(camera))
     }
@@ -1426,7 +1440,7 @@ fn surface_programs(
     programs: &mut Programs<'_>,
     nodes: &SceneNodes<'_>,
     mattes: Option<usize>,
-    data: &[&'static RenderProgram],
+    data: &[Render3dOutput],
 ) -> crate::Result<()> {
     let lens = nodes.lens();
     for material in &nodes.shaded {
@@ -1436,19 +1450,28 @@ fn surface_programs(
         let split = (lens && mattes.is_some()).then_some((0, true));
         for (names, split) in lit.into_iter().chain(split) {
             let extra_targets = lit_row(names, split).1;
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                let program = &surface_lit_programs(names, split)[0];
-                programs.dynamic_render(at, program, shader, target)?;
-            }
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    let program = &surface_lit_programs(names, split)[0];
+                    programs.dynamic_render(at, program, shader, target)?;
+                }
+                Ok(())
+            })?;
         }
-        for program in data {
-            for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
-                programs.dynamic_render(at, program, shader, replace_spec(cull))?;
-            }
+        for &output in data {
+            let Some([_, program]) = data_program(output) else {
+                continue;
+            };
+            programs.lit(nodes.lights_rects(output), |programs| {
+                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                    programs.dynamic_render(at, program, shader, replace_spec(cull))?;
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -1496,11 +1519,14 @@ impl Render3d {
         let mut lit = false;
         let mut surface_data = Vec::new();
         for output in reads {
-            if let Some([data_program, surface_program]) = data_program(output) {
-                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
-                    programs.render(data_program, replace_spec(cull), 0)?;
-                }
-                surface_data.push(surface_program);
+            if let Some([data_program, _]) = data_program(output) {
+                programs.lit(nodes.lights_rects(output), |programs| {
+                    for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                        programs.render(data_program, replace_spec(cull), 0)?;
+                    }
+                    Ok(())
+                })?;
+                surface_data.push(output);
                 if output == Render3dOutput::Depth {
                     programs.compute(&SCENE_3D_DEPTH_STORE)?;
                 }
@@ -1510,13 +1536,16 @@ impl Render3d {
                 continue;
             }
             let (shader, _, extra_targets) = lit_programs(mattes, false, false);
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                programs.render(shader, target, 0)?;
-            }
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    programs.render(shader, target, 0)?;
+                }
+                Ok(())
+            })?;
             crate::gpu::mips::programs(programs)?;
             // Mattes read alone resolve no colour and draw no background.
             if color {
@@ -1531,11 +1560,13 @@ impl Render3d {
         }
         if nodes.rect_lights && lit {
             for camera in &nodes.cameras {
-                lens_programs(camera, programs)?;
+                lens_programs(camera, true, programs)?;
             }
-            for material in &nodes.materials {
-                catcher_programs(&material.params.shadow_catcher, programs)?;
-            }
+            programs.lit(true, |programs| {
+                nodes.materials.iter().try_for_each(|material| {
+                    catcher_programs(&material.params.shadow_catcher, programs)
+                })
+            })?;
         }
         surface_programs(programs, nodes, lit.then_some(mattes), &surface_data)
     }
@@ -1818,9 +1849,7 @@ impl RecordNode for Render3d {
         let nodes = self.scene.map_or_else(SceneNodes::default, |scene| {
             SceneNodes::of(graph, scene.node)
         });
-        programs.lit(nodes.rect_lights, |programs| {
-            self.lit_programs(programs, &nodes)
-        })?;
+        self.lit_programs(programs, &nodes)?;
         surface_shadow_programs(programs, &nodes)
     }
 
