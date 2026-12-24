@@ -11,7 +11,7 @@ use std::{
 
 use libloading::Library;
 
-use crate::Size;
+use crate::{DenoiserSource, Size};
 
 const LIBRARY: &str = if cfg!(windows) {
     "OpenImageDenoise.dll"
@@ -107,10 +107,9 @@ impl Drop for Denoiser {
 }
 
 impl Denoiser {
-    /// Loads the library, from `folder` when it is named and otherwise from beside the executable
-    /// or where the system keeps libraries, for frames drawn on `device`.
-    pub fn open(device: &wgpu::Device, folder: Option<&Path>) -> Result<Arc<Self>, String> {
-        let api = load(folder)?;
+    /// Loads the library from `source`, for frames drawn on `device`.
+    pub fn open(device: &wgpu::Device, source: &DenoiserSource) -> Result<Arc<Self>, String> {
+        let api = load(source)?;
         // SAFETY: The id is 16 bytes, as the library reads.
         let by_id = device_id(device)
             .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) });
@@ -410,25 +409,30 @@ impl DenoisedFrame {
     }
 }
 
-fn load(folder: Option<&Path>) -> Result<Api, String> {
-    let paths = match folder {
-        Some(folder) => vec![folder.join(LIBRARY)],
-        None => {
-            let executable = std::env::current_exe().ok();
-            let beside = executable.and_then(|path| Some(path.parent()?.join(LIBRARY)));
-            beside.into_iter().chain([LIBRARY.into()]).collect()
-        }
-    };
-    let mut failed = String::new();
-    for path in paths {
-        // SAFETY: The host names the library or installs it, and loading it runs only its own
-        // initialization.
-        match unsafe { Library::new(&path) } {
-            Ok(library) => return Api::new(library).map_err(|error| error.to_string()),
-            Err(error) => failed = error.to_string(),
-        }
+fn load(source: &DenoiserSource) -> Result<Api, String> {
+    if let DenoiserSource::Folder(folder) = source {
+        return load_file(&folder.join(LIBRARY));
     }
-    Err(failed)
+    let executable = std::env::current_exe().ok();
+    let bundled =
+        executable.and_then(|path| Some(path.parent()?.parent()?.join("lib").join(LIBRARY)));
+    let installed = bundled
+        .and_then(|path| load_file(&path).ok())
+        .map_or_else(|| load_file(Path::new(LIBRARY)), Ok);
+    match source {
+        DenoiserSource::InstalledOr(install) if installed.is_err() => {
+            load_file(&install()?.join(LIBRARY))
+        }
+        _ => installed,
+    }
+}
+
+fn load_file(path: &Path) -> Result<Api, String> {
+    // SAFETY: The host names the library or installs it, and loading it runs only its own
+    // initialization.
+    unsafe { Library::new(path) }
+        .and_then(Api::new)
+        .map_err(|error| error.to_string())
 }
 
 /// Takes the last error of `device`, or of the library when there is none.

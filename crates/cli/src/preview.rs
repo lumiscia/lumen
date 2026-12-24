@@ -16,8 +16,8 @@ use image::{
 };
 use lumen_engine::gpu::{DEFAULT_MAX_TEXT_GLYPHS, MAX_TEXT_GLYPHS_CEILING};
 use lumen_engine::render::{
-    CancelToken, DEFAULT_JPEG_QUALITY, FrameRange, GpuSettings, ImageRender, OutputFormat,
-    RenderOutput, RendererConfig,
+    CancelToken, DEFAULT_JPEG_QUALITY, FrameRange, ImageRender, OutputFormat, RenderOutput,
+    RendererConfig,
 };
 
 use crate::{
@@ -219,7 +219,7 @@ pub(crate) fn preview(args: &PreviewArgs) -> Result<()> {
 
     let media_store = args.source.media_store()?.explaining_missing_sources();
     let renderer = RendererConfig {
-        gpu: GpuSettings::from_env(),
+        gpu: crate::denoiser::gpu_settings(),
         max_text_glyphs: args.max_text_glyphs as usize,
         ..RendererConfig::default()
     };

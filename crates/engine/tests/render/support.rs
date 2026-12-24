@@ -88,7 +88,7 @@ impl Gpu {
             self.0.gpu.queue.clone(),
             self.0.gpu.adapter_info().cloned(),
         );
-        renderer.denoiser_dir.clone_from(&self.0.gpu.denoiser_dir);
+        renderer.denoiser.clone_from(&self.0.gpu.denoiser);
         GpuCompositionRenderer::from_renderer(renderer)
     }
 

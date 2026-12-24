@@ -191,7 +191,7 @@ impl TracedFrames {
     ) -> (BufRef, Option<Result<Arc<DenoisedFrame>, String>>) {
         let denoiser = denoise.then(|| {
             self.denoiser
-                .get_or_insert_with(|| Denoiser::open(rec.device(), rec.denoiser_dir()))
+                .get_or_insert_with(|| Denoiser::open(rec.device(), rec.denoiser()))
                 .clone()
         });
         let (denoiser, mut missing) = match denoiser {
