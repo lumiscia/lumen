@@ -15,6 +15,8 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     adapter_info: Option<wgpu::AdapterInfo>,
+    /// As in [`GpuSettings::denoiser_dir`].
+    pub denoiser_dir: Option<std::path::PathBuf>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
 }
@@ -79,6 +81,9 @@ pub struct GpuSettings {
     pub backend_options: wgpu::BackendOptions,
     pub power_preference: wgpu::PowerPreference,
     pub force_fallback_adapter: bool,
+    /// The folder holding Open Image Denoise, which is otherwise looked for beside the executable
+    /// and then where the system keeps libraries.
+    pub denoiser_dir: Option<std::path::PathBuf>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub pipeline_cache: crate::PipelineCacheMode,
 }
@@ -95,6 +100,7 @@ impl Default for GpuSettings {
             backend_options: wgpu::BackendOptions::default(),
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
+            denoiser_dir: None,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: crate::PipelineCacheMode::Disabled,
         }
@@ -129,6 +135,7 @@ impl GpuSettings {
             power_preference: wgpu::PowerPreference::from_env()
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
             force_fallback_adapter: env_flag("LUMEN_GPU_FORCE_FALLBACK_ADAPTER"),
+            denoiser_dir: std::env::var_os("LUMEN_OIDN_DIR").map(Into::into),
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: crate::PipelineCacheMode::from_env(),
         }
@@ -138,7 +145,8 @@ impl GpuSettings {
         &self,
         create: impl AsyncFn(&Self) -> Result<(Renderer, T)>,
     ) -> Result<(Renderer, T)> {
-        let opened = create(self).await?;
+        let mut opened = create(self).await?;
+        opened.0.denoiser_dir.clone_from(&self.denoiser_dir);
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         if self.pipeline_cache.is_enabled() {
             let (mut renderer, extra) = opened;
@@ -356,6 +364,7 @@ impl Renderer {
             device,
             queue,
             adapter_info,
+            denoiser_dir: None,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
         }

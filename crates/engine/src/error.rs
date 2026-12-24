@@ -1218,6 +1218,10 @@ pub enum WarningKind {
     #[code("scene.path_tracing_unavailable")]
     #[error("drawn without path tracing, as {reason}")]
     PathTracingUnavailable { reason: &'static str },
+    /// A `render_3d` asks for `path_denoise` where the denoiser isn't installed, so its noise stays.
+    #[code("scene.denoiser_unavailable")]
+    #[error("drawn without denoising, as Open Image Denoise isn't available: {reason}")]
+    DenoiserUnavailable { reason: String },
     /// A video's colour tags name a transfer or primaries the renderer doesn't convert, so it reads
     /// as SDR or BT.709 in their place, or an image's embedded ICC profile can't be honoured, so it
     /// reads as sRGB.
@@ -1285,7 +1289,8 @@ impl WarningKind {
             Self::NoOutlines { .. } => None,
             Self::ShadowLimit { .. }
             | Self::MatteUnused { .. }
-            | Self::PathTracingUnavailable { .. } => Some("render_3d"),
+            | Self::PathTracingUnavailable { .. }
+            | Self::DenoiserUnavailable { .. } => Some("render_3d"),
             Self::UnsupportedColor { .. } | Self::ImageReduced { .. } => Some("media_in"),
             Self::ModelPrimitivesSkipped { .. } | Self::ModelVariantUnknown { .. } => {
                 Some("model_3d")
@@ -1309,6 +1314,7 @@ impl WarningKind {
             Self::NoOutlines { .. }
             | Self::ShadowLimit { .. }
             | Self::PathTracingUnavailable { .. }
+            | Self::DenoiserUnavailable { .. }
             | Self::ModelPrimitivesSkipped { .. }
             | Self::ModelVariantUnknown { .. } => None,
         }

@@ -223,6 +223,7 @@ struct TracedPixel {
     // How bright each path's light shows on its own, and how much of everything above the shadows
     // on catchers in front of it hide.
     bright_shade: u32,
+    guides: array<u32, 3>,
 }
 
 @group(0) @binding(12) var<storage, read> traced: array<TracedPixel>;

@@ -10,7 +10,9 @@ use std::{
 
 use foldhash::HashMap;
 use lumen_3d::glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
-use lumen_gpu::{BufRef, MeshInstance, Recorder, TriangleMesh};
+use lumen_gpu::{
+    BufRef, DenoisedFrame, Denoiser, MeshInstance, NoisyPixels, Recorder, TriangleMesh,
+};
 
 use super::*;
 use crate::gpu::frame_graph::dispatch_for;
@@ -76,55 +78,103 @@ pub(super) const SHOW: ComputeProgram = ComputeProgram {
     ],
 };
 
-/// The size of `Pixel` in `path.wgsl`.
-const PIXEL_BYTES: u64 = 48;
+/// Where `Pixel` in `path.wgsl` keeps what the denoiser reads.
+const PIXELS: NoisyPixels = NoisyPixels {
+    stride: 48,
+    light: 0,
+    shade: 34,
+    albedo: 36,
+    normal: 42,
+};
 
 /// Frames a size of traced frame is kept for after its last.
 const KEPT_FRAMES: u64 = 60;
 
-/// The buffers frames are traced into.
+/// The denoiser, once it has been asked for, and the buffers frames are traced into.
 #[derive(Default)]
-pub(crate) struct TracedFrames(Vec<TracedFrame>);
+pub(crate) struct TracedFrames {
+    denoiser: Option<Result<Arc<Denoiser>, String>>,
+    frames: Vec<TracedFrame>,
+}
 
 struct TracedFrame {
     size: Size,
     buffer: BufRef,
+    /// What denoises the buffer, which stays noisy without.
+    denoised: Option<Arc<DenoisedFrame>>,
     used: u64,
 }
 
 impl TracedFrames {
     pub(crate) fn release(&mut self, rec: &mut Recorder) {
-        for frame in self.0.drain(..) {
+        for frame in self.frames.drain(..) {
             rec.forget_buffer(frame.buffer);
         }
     }
 
-    /// The buffer to trace a frame of `size` into.
-    fn buffer(&mut self, rec: &mut Recorder, tick: u64, size: Size) -> BufRef {
-        self.0.retain(|frame| {
+    /// The buffer to trace a frame of `size` into and what denoises it, when `denoise` asks for it,
+    /// or why it can't be denoised.
+    #[allow(clippy::type_complexity)]
+    fn frame(
+        &mut self,
+        rec: &mut Recorder,
+        tick: u64,
+        size: Size,
+        denoise: bool,
+    ) -> (BufRef, Option<Result<Arc<DenoisedFrame>, String>>) {
+        self.frames.retain(|frame| {
             let keep = frame.used + KEPT_FRAMES > tick;
             if !keep {
                 rec.forget_buffer(frame.buffer);
             }
             keep
         });
-        if let Some(frame) = self.0.iter_mut().find(|frame| frame.size == size) {
-            frame.used = tick;
-            return frame.buffer;
-        }
-        let buffer = rec.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lumen traced frame"),
-            size: PIXEL_BYTES * u64::from(size.width) * u64::from(size.height),
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
+        let denoiser = denoise.then(|| {
+            self.denoiser
+                .get_or_insert_with(|| Denoiser::open(rec.device(), rec.denoiser_dir()))
+                .clone()
         });
-        let buffer = rec.adopt_buffer(Arc::new(buffer));
-        self.0.push(TracedFrame {
+        let (denoiser, mut missing) = match denoiser {
+            Some(Ok(denoiser)) => (Some(denoiser), None),
+            Some(Err(reason)) => (None, Some(reason)),
+            None => (None, None),
+        };
+        let kept = self
+            .frames
+            .iter_mut()
+            .find(|frame| frame.size == size && frame.denoised.is_some() == denoiser.is_some());
+        if let Some(frame) = kept {
+            frame.used = tick;
+            let denoised = missing.map(Err).or(frame.denoised.clone().map(Ok));
+            return (frame.buffer, denoised);
+        }
+        let denoised = denoiser.and_then(|denoiser| {
+            match denoiser.frame(rec.device(), rec.queue(), size, PIXELS) {
+                Ok(frame) => Some(Arc::new(frame)),
+                Err(reason) => {
+                    missing = Some(reason);
+                    None
+                }
+            }
+        });
+        let bytes = PIXELS.stride as u64 * u64::from(size.width) * u64::from(size.height);
+        let buffer = match &denoised {
+            Some(frame) => Arc::clone(frame.buffer()),
+            None => Arc::new(rec.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lumen traced frame"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })),
+        };
+        let buffer = rec.adopt_buffer(buffer);
+        self.frames.push(TracedFrame {
             size,
             buffer,
+            denoised: denoised.clone(),
             used: tick,
         });
-        buffer
+        (buffer, missing.map(Err).or(denoised.map(Ok)))
     }
 }
 
@@ -523,7 +573,7 @@ pub(super) fn record(
     );
     let tick = cx.tick();
     let (rec, cache) = cx.scene_cache();
-    let pixels = cache.traced.buffer(rec, tick, size);
+    let (pixels, denoised) = cache.traced.frame(rec, tick, size, params.path_denoise);
     let shared = [
         (0, cx.rec.storage_parts(&[bytemuck::bytes_of(&globals)])),
         (
@@ -601,6 +651,26 @@ pub(super) fn record(
             (44, cx.rec.texture_list(traced.textures.list.clone())),
         ]);
         cx.dispatch(program, &bindings, dispatch_for(size));
+    }
+    match denoised {
+        Some(Ok(frame)) => {
+            let clean_guides = path.lens_radius == 0.0;
+            let shade = collected
+                .scene
+                .objects
+                .iter()
+                .any(|object| object.surface.shadow_catcher);
+            cx.rec.host_work(Box::new(move |device, queue| {
+                frame
+                    .denoise(device, queue, clean_guides, shade)
+                    .map_err(|reason| format!("a path traced frame couldn't be denoised: {reason}"))
+            }));
+        }
+        Some(Err(reason)) => cx.warn(
+            node.id,
+            crate::error::WarningKind::DenoiserUnavailable { reason },
+        ),
+        None => {}
     }
     let output = cx.storage_target(size);
     let shown = cx.rec.uniform(&ResolveParams {

@@ -81,6 +81,8 @@ export type DiagnosticCode =
   | "scene.matte_unused"
   /** A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized. */
   | "scene.path_tracing_unavailable"
+  /** A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays. */
+  | "scene.denoiser_unavailable"
   /** A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn. */
   | "scene.model_primitives_skipped"
   /** A `model_3d`'s `variant` names a material variant its model lacks, so it shows its default materials. */
@@ -178,6 +180,7 @@ export const diagnosticCodes = [
   { code: "scene.shadow_limit", severity: "warning", foundBy: "render", meaning: "A `render_3d` scene has more than 8 lights casting shadows, so those past the first 8 cast none." },
   { code: "scene.matte_unused", severity: "warning", foundBy: "render", meaning: "A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0." },
   { code: "scene.path_tracing_unavailable", severity: "warning", foundBy: "render", meaning: "A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized." },
+  { code: "scene.denoiser_unavailable", severity: "warning", foundBy: "render", meaning: "A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays." },
   { code: "scene.model_primitives_skipped", severity: "warning", foundBy: "render", meaning: "A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn." },
   { code: "scene.model_variant_unknown", severity: "warning", foundBy: "render", meaning: "A `model_3d`'s `variant` names a material variant its model lacks, so it shows its default materials." },
   { code: "media.color_unsupported", severity: "warning", foundBy: "render", meaning: "A video's colour tags name a transfer or primaries the engine doesn't convert, so it renders as SDR or BT.709 in their place, or an image's ICC profile can't be honoured, so it renders as sRGB." },

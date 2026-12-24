@@ -37,6 +37,8 @@ struct Pixel {
     shown: vec3<f32>,
     cover: f32,
     bright_shade: u32,
+    // The colour and the normal of what each sample first sees, which guide the denoiser.
+    guides: array<u32, 3>,
 }
 
 // What an instance of the ray scene draws: the object it is, its buffers among `meshes`, and what
@@ -619,6 +621,13 @@ struct Gathered {
     shade: f32,
 }
 
+// What the sample first sees, or sees in a mirror: how the denoiser tells an edge from noise.
+struct Guide {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+}
+var<private> guide: Guide;
+
 fn behind(ndc: vec2<f32>) -> vec4<f32> {
     if (path.background == 0u) {
         return vec4<f32>(0.0);
@@ -634,6 +643,8 @@ fn gather(first: Ray, ndc: vec2<f32>, before: f32, limit: f32) -> Gathered {
     var clear = 1.0;
     var cone = path.spread;
     var travelled = before;
+    guide = Guide(vec3<f32>(1.0), vec3<f32>(0.0));
+    var guiding = true;
     var depth = 0u;
     for (var step = 0u; step < path.bounces + CLEAR_LAYERS; step += 1u) {
         let primary = depth == 0u;
@@ -642,9 +653,14 @@ fn gather(first: Ray, ndc: vec2<f32>, before: f32, limit: f32) -> Gathered {
         if (hit.kind == RAY_QUERY_INTERSECTION_NONE) {
             if (primary) {
                 let seen = behind(ndc);
+                guide.albedo = min(seen.rgb * globals.exposure, vec3<f32>(1.0));
                 return Gathered(vec4<f32>(seen.rgb * globals.exposure, seen.a), vec4<f32>(0.0), 0.0);
             }
-            light += limited(through * sky_light(ray.direction), depth);
+            let sky = sky_light(ray.direction);
+            if (guiding) {
+                guide.albedo *= min(sky * globals.exposure, vec3<f32>(1.0));
+            }
+            light += limited(through * sky, depth);
             break;
         }
         travelled += hit.t;
@@ -653,6 +669,11 @@ fn gather(first: Ray, ndc: vec2<f32>, before: f32, limit: f32) -> Gathered {
         if (s.alpha < 1.0 && !has(s.flags, FLAG_SHADOW_CATCHER) && random2().x >= s.alpha) {
             ray.origin = lift(s.position, -s.face);
             continue;
+        }
+        if (guiding && !has(s.flags, FLAG_SHADOW_CATCHER)) {
+            guide.albedo *= min(select(s.base, s.base + s.emissive, has(s.flags, FLAG_UNLIT)), vec3<f32>(1.0));
+            guide.normal = s.normal;
+            guiding = s.metallic > 0.5 && s.roughness < 0.15 && !has(s.flags, FLAG_UNLIT);
         }
         if (primary) {
             clear = fog_transmittance(s.position);
@@ -788,6 +809,8 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     var shown = vec4<f32>(0.0);
     var bright = 0.0;
     var shade = 0.0;
+    var albedo = vec3<f32>(0.0);
+    var normal = vec3<f32>(0.0);
     for (var i = 0u; i < path.samples; i += 1u) {
         sample_index = path.first_sample + i;
         dimension = 0u;
@@ -816,6 +839,8 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             light += got.light;
             shown += got.shown;
             shade += got.shade;
+            albedo += guide.albedo;
+            normal += guide.normal;
             let alone = tone_map(got.light.rgb, environment.tone_mapping);
             bright += max(alone.r, max(alone.g, alone.b));
         }
@@ -826,18 +851,30 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     if (path.first_sample > 0u) {
         let before = pixels[at];
         let bright_shade = unpack2x16float(before.bright_shade);
+        let color = unpack2x16float(before.guides[0]);
+        let across = unpack2x16float(before.guides[1]);
+        let along = unpack2x16float(before.guides[2]);
         light += vec4<f32>(before.light, before.alpha);
         shown += vec4<f32>(before.shown, before.cover);
         bright += bright_shade.x;
         shade += bright_shade.y;
+        albedo += vec3<f32>(color, across.x);
+        normal += vec3<f32>(across.y, along);
     }
     light *= path.scale;
     shown *= path.scale;
+    albedo *= path.scale;
+    normal *= path.scale;
     pixels[at] = Pixel(
         light.rgb,
         light.a,
         shown.rgb,
         shown.a,
         pack2x16float(vec2<f32>(bright, shade) * path.scale),
+        array<u32, 3>(
+            pack2x16float(albedo.xy),
+            pack2x16float(vec2<f32>(albedo.z, normal.x)),
+            pack2x16float(normal.yz),
+        ),
     );
 }

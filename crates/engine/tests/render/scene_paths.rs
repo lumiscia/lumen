@@ -90,7 +90,8 @@ fn direct_light_is_traced_as_it_is_rasterized() {
     nodes.push(merge(12, &objects, json!({})));
     let params = |traced: bool| {
         json!({ "environment": 0, "supersample": 4, "fog_density": 0.03, "fog_color": "#8090a0",
-                "path_tracing": traced, "path_bounces": 0, "path_samples": 256 })
+                "path_tracing": traced, "path_bounces": 0, "path_samples": 256,
+                "path_denoise": false })
     };
     let media = gradient();
     let [rasterized, traced] =
@@ -132,7 +133,8 @@ fn a_mirror_shows_what_stands_beside_it() {
         json!({ "color": "#ff0000" }),
     ));
     nodes.push(merge(4, &[1, 2, 3], json!({})));
-    let params = json!({ "environment": 0, "path_tracing": true, "path_samples": 4 });
+    let params = json!({ "environment": 0, "path_tracing": true, "path_samples": 4,
+                         "path_denoise": false });
     let composition = Composition::from(render_3d_with(params, nodes));
     let mut renderer = gpu().renderer();
     renderer.compile(&composition).expect("the scene compiles");
@@ -157,6 +159,7 @@ fn a_rect_light_lights_a_floor_the_same_however_its_paths_meet_it() {
         let mut render = render;
         render["environment"] = json!(0);
         render["path_samples"] = json!(64);
+        render["path_denoise"] = json!(false);
         let mut card_material = json!({ "color": "#000000", "cast_shadows": false });
         card_material["opacity"] = card;
         render_3d_with(
@@ -200,6 +203,45 @@ fn a_rect_light_lights_a_floor_the_same_however_its_paths_meet_it() {
             );
         }
     }
+}
+
+#[test]
+fn denoising_brings_few_samples_near_many() {
+    if !traces_rays() {
+        return;
+    }
+    let scene = |samples: u32, denoise: bool| {
+        let params =
+            json!({ "path_tracing": true, "path_samples": samples, "path_denoise": denoise });
+        render_3d_with(
+            params,
+            vec![
+                json!({ "id": 1, "type": "shape_3d", "params": {
+                    "shape": "plane", "size": [12, 1, 12], "position": [0, -0.5, 0] } }),
+                json!({ "id": 2, "type": "shape_3d", "params": { "rotation": [0, 30, 0] } }),
+                json!({ "id": 3, "type": "camera_3d", "params": {
+                    "position": [0, 1.5, 4], "look_at": true } }),
+                merge(4, &[1, 2, 3], json!({})),
+            ],
+        )
+    };
+    let media = TestMedia::default();
+    let mut renderer = gpu().renderer();
+    let denoised = render(&mut renderer, &scene(8, true).into(), 0.0, &media);
+    if let Some(warning) = renderer.take_diagnostics().first() {
+        assert_eq!(warning.code, "scene.denoiser_unavailable");
+        eprintln!("skipped: {}", warning.message);
+        return;
+    }
+    let noisy = drawn(scene(8, false), &media);
+    let clean = drawn(scene(1024, false), &media);
+    let error = |frame: &Frame| -> u32 {
+        every_pixel()
+            .map(|(x, y)| u32::from(frame.pixel(x, y)[0].abs_diff(clean.pixel(x, y)[0])).pow(2))
+            .sum()
+    };
+    let (before, after) = (error(&noisy), error(&denoised));
+    assert!(after * 3 < before, "{before} noisy, {after} denoised");
 }
 
 #[test]

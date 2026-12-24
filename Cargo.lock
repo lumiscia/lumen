@@ -1694,6 +1694,7 @@ dependencies = [
  "ash",
  "bytemuck",
  "foldhash",
+ "libloading 0.8.9",
  "objc2",
  "objc2-metal",
  "pollster",

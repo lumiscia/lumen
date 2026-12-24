@@ -83,11 +83,13 @@ impl Gpu {
 
     /// A production renderer with its default output dither.
     pub fn dithered_renderer(&self) -> GpuCompositionRenderer {
-        GpuCompositionRenderer::from_renderer(lumen_gpu::Renderer::from_device_with_adapter_info(
+        let mut renderer = lumen_gpu::Renderer::from_device_with_adapter_info(
             self.0.gpu.device.clone(),
             self.0.gpu.queue.clone(),
             self.0.gpu.adapter_info().cloned(),
-        ))
+        );
+        renderer.denoiser_dir.clone_from(&self.0.gpu.denoiser_dir);
+        GpuCompositionRenderer::from_renderer(renderer)
     }
 
     /// A renderer whose sources all fill the canvas and render on every frame.

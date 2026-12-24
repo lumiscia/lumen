@@ -42,13 +42,7 @@ pub struct VulkanDeviceInfo {
 
 impl Renderer {
     pub fn vulkan_device_info(&self) -> Result<VulkanDeviceInfo> {
-        let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu_hal::api::Vulkan>() }) else {
-            bail!("wgpu device is not using the Vulkan backend");
-        };
-        Ok(vulkan_device_info(
-            hal_device.shared_instance().raw_instance(),
-            hal_device.raw_physical_device(),
-        ))
+        device_info(&self.device)
     }
 
     /// Creates a zeroed `size`-byte device-local buffer whose memory is exported as an opaque fd.
@@ -60,103 +54,122 @@ impl Renderer {
         size: u64,
         usage: wgpu::BufferUsages,
     ) -> Result<ExportableVulkanBuffer> {
-        if !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
-            bail!("exportable buffer size {size} is not a multiple of 4");
-        }
-        let usage = usage | wgpu::BufferUsages::COPY_DST;
-        let Some(hal_device) = (unsafe { self.device.as_hal::<wgpu_hal::api::Vulkan>() }) else {
-            bail!("wgpu device is not using the Vulkan backend");
-        };
-        let hal_device = &*hal_device;
-        let raw_device = hal_device.raw_device();
-        let raw_instance = hal_device.shared_instance().raw_instance();
-        let physical_device = hal_device.raw_physical_device();
+        exportable_buffer(&self.device, &self.queue, label, size, usage)
+    }
+}
 
-        let mut external_buffer = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let buffer_info = vk::BufferCreateInfo::default()
-            .push_next(&mut external_buffer)
-            .size(size)
-            .usage(map_buffer_usage(usage))
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { raw_device.create_buffer(&buffer_info, None) }
-            .map_err(|err| anyhow!("vkCreateBuffer for exportable buffer failed: {err:?}"))?;
-        let requirements = unsafe { raw_device.get_buffer_memory_requirements(buffer) };
-        let memory_type_index = match find_device_local_memory_type(
-            raw_instance,
-            physical_device,
-            requirements.memory_type_bits,
-        ) {
-            Ok(index) => index,
-            Err(err) => {
-                unsafe { raw_device.destroy_buffer(buffer, None) };
-                return Err(err);
-            }
-        };
-        let mut export_allocate = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let allocate_info = vk::MemoryAllocateInfo::default()
-            .push_next(&mut export_allocate)
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type_index);
-        let memory = match unsafe { raw_device.allocate_memory(&allocate_info, None) } {
-            Ok(memory) => memory,
-            Err(err) => {
-                unsafe { raw_device.destroy_buffer(buffer, None) };
-                return Err(anyhow!(
-                    "vkAllocateMemory for exportable buffer failed: {err:?}"
-                ));
-            }
-        };
-        let destroy = || unsafe {
-            raw_device.free_memory(memory, None);
-            raw_device.destroy_buffer(buffer, None);
-        };
-        if let Err(err) = unsafe { raw_device.bind_buffer_memory(buffer, memory, 0) } {
-            destroy();
+pub(crate) fn device_info(device: &wgpu::Device) -> Result<VulkanDeviceInfo> {
+    let Some(hal_device) = (unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }) else {
+        bail!("wgpu device is not using the Vulkan backend");
+    };
+    Ok(vulkan_device_info(
+        hal_device.shared_instance().raw_instance(),
+        hal_device.raw_physical_device(),
+    ))
+}
+
+/// [`Renderer::create_exportable_vulkan_buffer`] on `device`.
+pub(crate) fn exportable_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: Option<&str>,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> Result<ExportableVulkanBuffer> {
+    if !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) {
+        bail!("exportable buffer size {size} is not a multiple of 4");
+    }
+    let usage = usage | wgpu::BufferUsages::COPY_DST;
+    let Some(hal_device) = (unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }) else {
+        bail!("wgpu device is not using the Vulkan backend");
+    };
+    let hal_device = &*hal_device;
+    let raw_device = hal_device.raw_device();
+    let raw_instance = hal_device.shared_instance().raw_instance();
+    let physical_device = hal_device.raw_physical_device();
+
+    let mut external_buffer = vk::ExternalMemoryBufferCreateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let buffer_info = vk::BufferCreateInfo::default()
+        .push_next(&mut external_buffer)
+        .size(size)
+        .usage(map_buffer_usage(usage))
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let buffer = unsafe { raw_device.create_buffer(&buffer_info, None) }
+        .map_err(|err| anyhow!("vkCreateBuffer for exportable buffer failed: {err:?}"))?;
+    let requirements = unsafe { raw_device.get_buffer_memory_requirements(buffer) };
+    let memory_type_index = match find_device_local_memory_type(
+        raw_instance,
+        physical_device,
+        requirements.memory_type_bits,
+    ) {
+        Ok(index) => index,
+        Err(err) => {
+            unsafe { raw_device.destroy_buffer(buffer, None) };
+            return Err(err);
+        }
+    };
+    let mut export_allocate = vk::ExportMemoryAllocateInfo::default()
+        .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+    let allocate_info = vk::MemoryAllocateInfo::default()
+        .push_next(&mut export_allocate)
+        .allocation_size(requirements.size)
+        .memory_type_index(memory_type_index);
+    let memory = match unsafe { raw_device.allocate_memory(&allocate_info, None) } {
+        Ok(memory) => memory,
+        Err(err) => {
+            unsafe { raw_device.destroy_buffer(buffer, None) };
             return Err(anyhow!(
-                "vkBindBufferMemory for exportable buffer failed: {err:?}"
+                "vkAllocateMemory for exportable buffer failed: {err:?}"
             ));
         }
-        let memory_fd = match export_memory_fd(raw_instance, raw_device, memory) {
-            Ok(fd) => fd,
-            Err(err) => {
-                destroy();
-                return Err(err);
-            }
-        };
-
-        let drop_device = raw_device.clone();
-        let drop_callback: wgpu_hal::DropCallback = Box::new(move || unsafe {
-            drop_device.free_memory(memory, None);
-            drop_device.destroy_buffer(buffer, None);
-        });
-        let hal_buffer =
-            unsafe { wgpu_hal::vulkan::Buffer::from_raw_externally_owned(buffer, drop_callback) };
-        let buffer = unsafe {
-            self.device.create_buffer_from_hal::<wgpu_hal::api::Vulkan>(
-                hal_buffer,
-                &wgpu::BufferDescriptor {
-                    label,
-                    size,
-                    usage,
-                    mapped_at_creation: false,
-                },
-            )
-        };
-        // wgpu doesn't track the initialization of a buffer it didn't allocate.
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
-        encoder.clear_buffer(&buffer, 0, None);
-        self.queue.submit([encoder.finish()]);
-
-        Ok(ExportableVulkanBuffer {
-            buffer: Arc::new(buffer),
-            memory_fd,
-            allocation_size: requirements.size,
-        })
+    };
+    let destroy = || unsafe {
+        raw_device.free_memory(memory, None);
+        raw_device.destroy_buffer(buffer, None);
+    };
+    if let Err(err) = unsafe { raw_device.bind_buffer_memory(buffer, memory, 0) } {
+        destroy();
+        return Err(anyhow!(
+            "vkBindBufferMemory for exportable buffer failed: {err:?}"
+        ));
     }
+    let memory_fd = match export_memory_fd(raw_instance, raw_device, memory) {
+        Ok(fd) => fd,
+        Err(err) => {
+            destroy();
+            return Err(err);
+        }
+    };
+
+    let drop_device = raw_device.clone();
+    let drop_callback: wgpu_hal::DropCallback = Box::new(move || unsafe {
+        drop_device.free_memory(memory, None);
+        drop_device.destroy_buffer(buffer, None);
+    });
+    let hal_buffer =
+        unsafe { wgpu_hal::vulkan::Buffer::from_raw_externally_owned(buffer, drop_callback) };
+    let buffer = unsafe {
+        device.create_buffer_from_hal::<wgpu_hal::api::Vulkan>(
+            hal_buffer,
+            &wgpu::BufferDescriptor {
+                label,
+                size,
+                usage,
+                mapped_at_creation: false,
+            },
+        )
+    };
+    // wgpu doesn't track the initialization of a buffer it didn't allocate.
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
+    encoder.clear_buffer(&buffer, 0, None);
+    queue.submit([encoder.finish()]);
+
+    Ok(ExportableVulkanBuffer {
+        buffer: Arc::new(buffer),
+        memory_fd,
+        allocation_size: requirements.size,
+    })
 }
 
 fn vulkan_device_info(

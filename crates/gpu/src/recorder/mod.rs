@@ -263,6 +263,8 @@ enum RecordedPass {
     },
     /// Submits the passes before it apart from those after it.
     Submit,
+    /// Runs one of the frame's `host_work` once the passes before it have finished.
+    Host(u32),
 }
 
 impl RecordedPass {
@@ -303,7 +305,7 @@ impl RecordedPass {
                 visit(destination);
             }
             Self::Clear { texture } => visit(texture),
-            Self::Submit => {}
+            Self::Submit | Self::Host(_) => {}
         }
     }
 }
@@ -330,7 +332,12 @@ pub struct RecorderStats {
     pub external_copies: u64,
 }
 
+/// Work outside the recorder on what the passes before it left, or why it failed.
+pub type HostWork = Box<dyn Fn(&wgpu::Device, &wgpu::Queue) -> Result<(), String> + Send + Sync>;
+
 pub struct Recorder {
+    denoiser_dir: Option<std::path::PathBuf>,
+    host_work: Vec<HostWork>,
     rays: rays::Structures,
     trusted_ray_queries: Vec<&'static str>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
@@ -379,7 +386,8 @@ pub struct Recorder {
 impl Recorder {
     /// Records on the renderer's device with its cache of built-in pipelines.
     pub fn for_renderer(renderer: &crate::Renderer) -> Self {
-        let recorder = Self::new(renderer.device.clone(), renderer.queue.clone());
+        let mut recorder = Self::new(renderer.device.clone(), renderer.queue.clone());
+        recorder.denoiser_dir.clone_from(&renderer.denoiser_dir);
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         let recorder = Self {
             pipeline_cache: renderer.pipeline_cache.clone(),
@@ -418,6 +426,8 @@ impl Recorder {
             queue,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
+            denoiser_dir: None,
+            host_work: Vec::new(),
             rays: Default::default(),
             trusted_ray_queries: Vec::new(),
             frame: 0,
@@ -465,6 +475,11 @@ impl Recorder {
         &self.device
     }
 
+    /// Where the renderer's settings say Open Image Denoise is.
+    pub fn denoiser_dir(&self) -> Option<&std::path::Path> {
+        self.denoiser_dir.as_deref()
+    }
+
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
     }
@@ -506,6 +521,7 @@ impl Recorder {
         self.abort_program_batch();
         self.frame += 1;
         self.passes.clear();
+        self.host_work.clear();
         if !self.rays.scenes.is_empty() {
             self.rays.scenes.clear();
             self.purge_groups(|res| matches!(res, KeyRes::RayScene(_)));
@@ -748,6 +764,14 @@ impl Recorder {
     /// device whose one submission runs for seconds, so passes that long go in several.
     pub fn split_submission(&mut self) {
         self.passes.push(RecordedPass::Submit);
+    }
+
+    /// Runs `work` between the passes recorded so far, which have finished by then, and the rest of
+    /// the frame.
+    pub fn host_work(&mut self, work: HostWork) {
+        self.passes
+            .push(RecordedPass::Host(self.host_work.len() as u32));
+        self.host_work.push(work);
     }
 
     pub fn pass_count(&self) -> usize {
