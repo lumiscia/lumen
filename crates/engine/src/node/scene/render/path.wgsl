@@ -694,12 +694,19 @@ fn gather(first: Ray, ndc: vec2<f32>, before: f32, limit: f32) -> Gathered {
                     let got = caught(s, false);
                     kept = 1.0 - s.unlit_shadows * select(0.0, 1.0 - got.y / got.x, got.x > 0.0);
                 }
-                let color = (s.base + s.emissive) * kept;
+                let color = s.base + s.emissive;
                 let fog = vec4<f32>(globals.fog_color, 1.0) * (1.0 - clear);
                 if (has(s.flags, FLAG_RASTER)) {
-                    return Gathered(vec4<f32>(0.0), vec4<f32>(color, 1.0) * clear + fog, 0.0);
+                    return Gathered(vec4<f32>(0.0), vec4<f32>(color * kept, 1.0) * clear + fog, 0.0);
                 }
-                return Gathered(vec4<f32>(exposed(color), 1.0) * clear, fog, 0.0);
+                let bright = exposed(color);
+                let flat = flat_share(bright, environment.tone_mapping);
+                let own = min(bright, vec3<f32>(1.0));
+                return Gathered(
+                    vec4<f32>(bright * kept, 1.0) * clear * (1.0 - flat),
+                    vec4<f32>(own * kept, 1.0) * clear * flat + fog,
+                    0.0,
+                );
             }
         }
         if (has(s.flags, FLAG_UNLIT)) {

@@ -10121,9 +10121,9 @@
                     "x-lumen-readType": "number"
                   },
                   "tone_mapping": {
-                    "default": "none",
+                    "default": "neutral",
                     "description": "How light brighter than white is brought into range.",
-                    "enum": ["none", "aces", "agx"],
+                    "enum": ["none", "aces", "agx", "neutral"],
                     "title": "Tone Mapping",
                     "type": "string",
                     "x-lumen-enumOptions": [
@@ -10141,6 +10141,11 @@
                         "label": "Agx",
                         "name": "agx",
                         "value": 2
+                      },
+                      {
+                        "label": "Neutral",
+                        "name": "neutral",
+                        "value": 3
                       }
                     ],
                     "x-lumen-kind": "enum",

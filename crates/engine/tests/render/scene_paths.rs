@@ -109,6 +109,58 @@ fn direct_light_is_traced_as_it_is_rasterized() {
 }
 
 #[test]
+fn neutral_tone_mapping_rolls_off_highlights_and_keeps_unlit_colours() {
+    // An unlit card in a full colour on the left, and one glowing past white on the right.
+    let mut nodes = flat(
+        1,
+        21,
+        json!({ "size": [1, 2, 0], "position": [-0.6, 0, 0] }),
+        json!({ "color": "#ff2060" }),
+    )
+    .to_vec();
+    nodes.extend([
+        material(22, json!({ "color": "#ff8000", "emissive": 3 })),
+        with_material(
+            json!({ "id": 2, "type": "shape_3d", "params": {
+                "size": [1, 2, 0], "position": [0.6, 0, 0] } }),
+            22,
+        ),
+    ]);
+    let scene = |f_stop: f64, traced: bool| {
+        let mut nodes = nodes.clone();
+        nodes.push(json!({ "id": 3, "type": "camera_3d", "params": {
+            "position": [0, 0, 4], "focus_distance": 4, "f_stop": f_stop } }));
+        nodes.push(merge(4, &[1, 2, 3], json!({})));
+        render_3d_with(
+            json!({ "environment": 0, "path_tracing": traced, "path_samples": 16,
+                    "path_denoise": false }),
+            nodes,
+        )
+    };
+    let mut views = vec![(0.0, false), (2.8, false)];
+    if traces_rays() {
+        views.push((0.0, true));
+    }
+    for (f_stop, traced) in views {
+        let frame = drawn(scene(f_stop, traced), &TestMedia::default());
+        let flat = frame.pixel(SIZE.0 * 3 / 10, SIZE.1 / 2);
+        assert!(
+            flat.iter()
+                .zip([255, 32, 96, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "f/{f_stop}, traced {traced}: the unlit card is {flat:?}"
+        );
+        // Clipped, it would be [255, 255, 0].
+        let [r, g, b, _] = frame.pixel(SIZE.0 * 7 / 10, SIZE.1 / 2);
+        assert!(
+            r > 245 && (150..240).contains(&g) && b > 60,
+            "f/{f_stop}, traced {traced}: the glowing card is {:?}",
+            [r, g, b]
+        );
+    }
+}
+
+#[test]
 fn a_mirror_shows_what_stands_beside_it() {
     if !traces_rays() {
         return;
@@ -134,7 +186,7 @@ fn a_mirror_shows_what_stands_beside_it() {
     ));
     nodes.push(merge(4, &[1, 2, 3], json!({})));
     let params = json!({ "environment": 0, "path_tracing": true, "path_samples": 4,
-                         "path_denoise": false });
+                         "path_denoise": false, "tone_mapping": "none" });
     let composition = Composition::from(render_3d_with(params, nodes));
     let mut renderer = gpu().renderer();
     renderer.compile(&composition).expect("the scene compiles");
