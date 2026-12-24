@@ -26,6 +26,7 @@ export type {
   CompositionOptions,
   ConnectOptions,
   DefinitionAssets,
+  DefinitionTemplate,
   ConnectSource,
   ExpressionInput,
   NodeFunctions,
