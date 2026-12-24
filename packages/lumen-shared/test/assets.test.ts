@@ -38,3 +38,16 @@ describe("defineAssets", () => {
     }
   });
 });
+
+describe("defineAssets with computed names", () => {
+  type Model = "chair" | "lamp";
+
+  test("a known set keeps its names and kinds, and an open set stays checked", () => {
+    const known = defineAssets({} as Record<`model_${Model}`, "model">);
+    const name = "chair" as Model;
+    expectTypeOf(known[`model_${name}`]).toExtend<AssetRef<`model_${Model}`, "model">>();
+
+    const open = defineAssets({} as Record<string, "model">);
+    expectTypeOf(open["anything"]).toEqualTypeOf<AssetRef<string, "model"> | undefined>();
+  });
+});
