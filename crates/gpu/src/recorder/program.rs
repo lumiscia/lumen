@@ -444,16 +444,13 @@ impl Recorder {
                             used_modules.insert(*shader);
                             (false, None)
                         }
-                        PendingSource::Dynamic { hash, kind, .. } => {
-                            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS - 1);
-                            match kind {
-                                PendingKind::Compute { .. } => {
-                                    self.stats.shader_modules_created += 1;
-                                    (true, None)
-                                }
-                                PendingKind::Render { .. } => (true, Some(*hash)),
+                        PendingSource::Dynamic { hash, kind, .. } => match kind {
+                            PendingKind::Compute { .. } => {
+                                self.stats.shader_modules_created += 1;
+                                (true, None)
                             }
-                        }
+                            PendingKind::Render { .. } => (true, Some(*hash)),
+                        },
                     };
                     self.programs[item.id.0 as usize] = Some(ProgramSlot::Ready(ProgramEntry {
                         program,
@@ -485,6 +482,13 @@ impl Recorder {
                 self.dynamic_modules.insert(hash, module);
                 self.stats.shader_modules_created += 1;
             }
+        }
+        // Once what was built is in, so it keeps the modules it is built from.
+        if pending
+            .iter()
+            .any(|item| matches!(item.source, PendingSource::Dynamic { .. }))
+        {
+            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS);
         }
         for (shader, module) in new_modules {
             if let Ok(module) = module
@@ -811,7 +815,7 @@ impl Recorder {
             &constants,
         )?;
         self.stats.shader_modules_created += 1;
-        Ok(self.insert_program(key, built, true))
+        Ok(self.insert_program(key, built, true, None))
     }
 
     /// A render program built from a shader source only known at runtime, cached by
@@ -896,11 +900,7 @@ impl Recorder {
                 return Err(error);
             }
         };
-        let program = self.insert_program(key, built, true);
-        if let Some(ProgramSlot::Ready(entry)) = &mut self.programs[program.0 as usize] {
-            entry.module = Some(source_hash);
-        }
-        Ok(program)
+        Ok(self.insert_program(key, built, true, Some(source_hash)))
     }
 
     /// Compiles a user's shader module from runtime source on a stack deep enough for the
@@ -998,7 +998,7 @@ impl Recorder {
             layout,
             &constants,
         )?;
-        let program = self.insert_program(key, built, false);
+        let program = self.insert_program(key, built, false, None);
         self.stats.shader_modules_created += u64::from(created);
         self.share_program(shader, module, parts, program);
         Ok(program)
@@ -1099,7 +1099,7 @@ impl Recorder {
             target,
             &constants,
         )?;
-        let program = self.insert_program(key, built, false);
+        let program = self.insert_program(key, built, false, None);
         self.stats.shader_modules_created += u64::from(created);
         self.share_program(shader, module, parts, program);
         Ok(program)
@@ -1208,24 +1208,27 @@ impl Recorder {
         }
     }
 
+    /// Adds `program`, built from the runtime module of source `module` if any, and then evicts
+    /// the oldest runtime programs past the limit.
     fn insert_program(
         &mut self,
         key: ProgramKey,
         program: RuntimeProgram,
         dynamic: bool,
+        module: Option<u64>,
     ) -> ProgramRef {
         self.stats.programs_created += 1;
-        if dynamic {
-            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS - 1);
-        }
         let entry = ProgramEntry {
             program,
             last_used: self.frame,
             dynamic,
-            module: None,
+            module,
         };
         let id = self.allocate_program_slot(ProgramSlot::Ready(entry));
         self.program_keys.insert(key, id);
+        if dynamic {
+            self.evict_dynamic_programs(MAX_DYNAMIC_PROGRAMS);
+        }
         id
     }
 
