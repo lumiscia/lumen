@@ -468,8 +468,9 @@ impl Hash for Literal {
 
 impl Op {
     /// Whether the value can differ for the same operands and frame-constant context: it reads
-    /// another node, measures text with a font session that its measurements load fonts into, or
-    /// reads the props of the template. Every builtin is listed, so a new one has to be classed.
+    /// another node, measures text with a font session that its measurements load fonts into,
+    /// reads the levels of a sound the host has analysed, or reads the props of the template.
+    /// Every builtin is listed, so a new one has to be classed.
     fn reads_state(&self) -> bool {
         match self {
             Op::ReadProperty(..) | Op::NodeRef(_) | Op::MeasureNode(..) => true,
@@ -481,7 +482,10 @@ impl Op {
             | Op::Conditional(..)
             | Op::Data(_) => false,
             Op::Builtin(builtin, _) => match builtin {
-                BuiltinFn::TextWidth | BuiltinFn::TextHeight | BuiltinFn::Prop => true,
+                BuiltinFn::TextWidth
+                | BuiltinFn::TextHeight
+                | BuiltinFn::AudioLevel
+                | BuiltinFn::Prop => true,
                 BuiltinFn::InstanceData
                 | BuiltinFn::Min
                 | BuiltinFn::Max
@@ -567,7 +571,10 @@ impl Op {
             Op::ReadProperty(..)
                 | Op::NodeRef(_)
                 | Op::MeasureNode(..)
-                | Op::Builtin(BuiltinFn::TextWidth | BuiltinFn::TextHeight, _)
+                | Op::Builtin(
+                    BuiltinFn::TextWidth | BuiltinFn::TextHeight | BuiltinFn::AudioLevel,
+                    _
+                )
         )
     }
 

@@ -737,6 +737,24 @@ impl<S: PlanSource> PlanMixer<S> {
             .collect()
     }
 
+    /// Asks for all of source `id`, as one window, in place of the parts the plan plays.
+    pub fn want_whole(&mut self, id: &str) {
+        self.wanted.insert(id.to_string(), vec![[0, u64::MAX]]);
+    }
+
+    /// The length of source `id` and its frames, when all of it is held.
+    pub fn whole_source(&self, id: &str) -> Option<(u64, impl Fn(u64) -> [f32; 2] + '_)> {
+        let held = self.sources.get(id)?;
+        let frames = match held {
+            Held::Whole(samples) => samples.frames() as u64,
+            Held::Windows { frames, windows } => match windows.as_slice() {
+                [window] if window.start == 0 && window.end >= *frames => *frames,
+                _ => return None,
+            },
+        };
+        Some((frames, |at| held.frame(at)))
+    }
+
     /// The length of source `id` in frames, whatever of it is held.
     pub fn source_frames(&self, id: &str) -> Option<u64> {
         self.sources.get(id).map(|held| match held {

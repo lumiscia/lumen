@@ -34,6 +34,7 @@ import {
   type Vec3Value,
 } from "./expression-core.js";
 import {
+  audioLevel as levelOf,
   ease as applyEasing,
   frame,
   key,
@@ -203,6 +204,23 @@ export const textWidth = measured("textWidth", measureWidth) as Measure<typeof m
  * params without its spans. The font family may be a font asset, which is read by its alias.
  */
 export const textHeight = measured("textHeight", measureHeight) as Measure<typeof measureHeight>;
+
+/**
+ * How loud a sound is `time` seconds into it, from 0 to 1, overall or between `lowHz` and
+ * `highHz`, as `audio_level` measures it. The source may be an audio or video asset, which is read
+ * by its alias: `audioLevel(assets.music, time, 30, 150)` follows a kick drum.
+ */
+export function audioLevel(
+  source: Arg<string> | AssetRef<string, "audio" | "video">,
+  time?: Num,
+  lowHz?: Num,
+  highHz?: Num,
+): Expr<number> {
+  const alias = isAssetRef(source)
+    ? assetAlias(source, ["audio", "video"], "`audioLevel` source")
+    : source;
+  return levelOf(alias, time, lowHz, highHz);
+}
 
 /** The frames `sampledKeys` samples: `start`, then every `step` frames, and always `end`. */
 export interface SampledKeysOptions {

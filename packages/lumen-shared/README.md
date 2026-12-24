@@ -386,6 +386,66 @@ export const film = composition({
 }
 ```
 
+## Following a sound
+
+`e.audio_level(asset, time, lowHz, highHz)` is how loud an audio or video asset is `time` seconds into it, from 0 to 1, so a param can follow the music. Without a band it measures the whole sound; between `lowHz` and `highHz` it follows one part, such as a kick drum at 30 to 150 Hz or a hi-hat above 5000 Hz. This circle swells on every kick:
+
+```ts
+import {
+  audioClip,
+  composition,
+  defineAssets,
+  expressions as e,
+  nodes as n,
+} from "@lumiscia/lumen-shared";
+
+const assets = defineAssets({ music: "audio" });
+const kick = e.audio_level(assets.music, e.time, 30, 150);
+const size = kick.mul(0.4).add(1);
+
+export const film = composition({
+  assets,
+  timeline: { fps: 30, duration_seconds: 10 },
+  root: n.render_2d({
+    drawing: n.fill_2d({
+      geometry: n.shape_2d({
+        geometry_kind: "ellipse",
+        width: 200,
+        height: 200,
+        position: [860, 440],
+        anchor: [100, 100],
+        scale: e.vec2(size, size),
+      }),
+      paint: [255, 80, 40, 255],
+    }),
+  }),
+  audio: [audioClip({ source: assets.music })],
+});
+```
+
+```json
+{
+  "type": "shape_2d",
+  "params": {
+    "geometry_kind": "ellipse",
+    "width": 200,
+    "height": 200,
+    "position": [860, 440],
+    "anchor": [100, 100],
+    "scale": "=vec2(((audio_level('music', time, 30, 150) * 0.4) + 1), ((audio_level('music', time, 30, 150) * 0.4) + 1))"
+  }
+}
+```
+
+The level is the RMS of the sound over 50 ms centred on `time`, divided by that of the loudest 50 ms of the same source in the same band, with the left and right channels added as power. Silence and times outside the source are 0. It depends only on the source and the time, so a frame renders the same alone, in a range or in the whole film, at any frame rate.
+
+- `time` counts in the source, not the timeline, and defaults to the composition's `time`. The function knows nothing of clips: for a clip of the music that starts 2 s into the film, read `e.audio_level(assets.music, e.time.sub(2))`.
+- The asset and the band are literals, so every source and band to analyse is known when the composition loads. A render decodes each source once, for all its bands, before its first frame; a composition that doesn't call it pays nothing.
+- There is no attack or release. For a softer pulse, average a few calls: `(audio_level('music', time - 0.04, 30, 150) + audio_level('music', time, 30, 150) + audio_level('music', time + 0.04, 30, 150)) / 3`. Averaging only earlier times makes it fall slowly after each hit.
+- It reads a source, never the mix, and only node params can call it: audio gains and timing expressions can't.
+- `check` reports an asset that isn't declared, one without sound such as an image, and a band that is empty or outside 0 to 24000 Hz. A video without an audio stream fails the render as an audio clip of it does.
+- The browser preview loads the sound of an audio asset before the first frame. The sound of a video it decodes in parts reads 0 until all of it is in, and the frame then redraws.
+
 ## Precompositions
 
 `defineComposition` defines a graph once, with its own timeline, props and sound, as a template under the document's `compositions`. A composition lists the definitions it places in `compositions`, and `clip()` places one as a `clip` node:

@@ -8,6 +8,7 @@
 //! browser preview plans the whole timeline once and plays it with [`PlanMixer`], which plays
 //! each segment as [`AudioMixer`] does, so the two mix alike.
 
+mod levels;
 mod mix;
 mod plan;
 
@@ -16,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) use levels::level_call;
+pub use levels::{Band, LevelAnalyser, NYQUIST_HZ, SourceLevels, analyse_levels, level_requests};
 pub use lumen_media::frames::RangeEnd;
 pub use mix::{AudioMixer, PlanMixer, PlanSource};
 pub use plan::{
@@ -636,6 +639,10 @@ fn expression_problem(
             }
             ExprNode::Builtin(builtin @ (BuiltinFn::TextWidth | BuiltinFn::TextHeight), _) => {
                 format!("measures text with `{}`", builtin.name())
+            }
+            // The preview plans its audio before it has analysed any source.
+            ExprNode::Builtin(BuiltinFn::AudioLevel, _) => {
+                "reads `audio_level`, which only node params can".to_string()
             }
             _ => return,
         };

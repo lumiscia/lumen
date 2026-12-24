@@ -868,6 +868,31 @@ export const expressionBuiltins = [
   {
     "args": [
       {
+        "kind": "string",
+        "name": "source"
+      },
+      {
+        "kind": "number",
+        "name": "time"
+      },
+      {
+        "kind": "number",
+        "name": "low_hz"
+      },
+      {
+        "kind": "number",
+        "name": "high_hz"
+      }
+    ],
+    "doc": "How loud the audio or video asset `source` is `time` seconds into it, from 0 to 1: the RMS of its sound over 50 ms centred on `time`, divided by that of its loudest 50 ms in the same band. `time` defaults to `time`; it counts in the source, so a clip that starts 2 s in reads `audio_level('music', time - 2)`. `low_hz` and `high_hz` limit it to a frequency band, as in `audio_level('music', time, 30, 150)` for a kick drum, and default to the whole range. Silence and times outside the source give 0. `source`, `low_hz` and `high_hz` are literals, and each source is analysed once before the first frame. Not in timing or audio expressions.",
+    "maxArgs": 4,
+    "minArgs": 1,
+    "name": "audio_level",
+    "returns": "number"
+  },
+  {
+    "args": [
+      {
         "kind": "number",
         "name": "t"
       }
@@ -1427,6 +1452,7 @@ export const expressionReservedNames = [
   "media_height",
   "media_fps",
   "media_frames",
+  "audio_level",
   "in_quad",
   "out_quad",
   "in_out_quad",

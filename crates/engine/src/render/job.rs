@@ -255,6 +255,10 @@ impl<'a> Job<'a> {
             &CancelToken,
         ) -> Result<(HeldRenderer, T), Error>,
     ) -> Result<(Self, T), Error> {
+        media
+            .analyse_levels(composition, &cancel)
+            .map_err(|err| Error::engine("failed to render", err))?;
+        cancel.check()?;
         let hardware_decode = media.video_options.prefer_hardware_decode;
         let needs = (encoder != GpuEncoder::Other).then_some(DeviceNeeds {
             decode: hardware_decode,

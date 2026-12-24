@@ -295,6 +295,19 @@ pub fn evaluate_builtin(
                 .map(ExpressionValue::Number)
                 .map_err(|what| named(format!("`{name}` has no {what}")))
         }
+        BuiltinFn::AudioLevel => {
+            let (source, band) = crate::audio::level_call(args)
+                .ok_or_else(|| named("`source` and the band must be literals".to_string()))?;
+            let seconds = if args.len() > 1 {
+                number(1)?
+            } else {
+                ctx.time_seconds()
+            };
+            let levels = ctx.media.and_then(|media| media.audio_levels(source));
+            Ok(ExpressionValue::Number(
+                levels.map_or(0.0, |levels| levels.at(band, seconds)),
+            ))
+        }
         BuiltinFn::Noise => Ok(ExpressionValue::Number(noise(
             checked(0, number(0)?)?,
             checked(1, number(1)?)?,
