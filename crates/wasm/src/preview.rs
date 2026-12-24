@@ -179,7 +179,15 @@ impl LumenPreviewController {
     }
 
     fn install(&self, composition: Composition) -> Result<(), JsValue> {
+        let levels = lumen_engine::audio::level_requests(&composition);
         self.update_state(|state| state.install_composition(composition))?;
+        let mut audio = self.audio_mut()?;
+        self.media.retain_levels(|id| levels.contains_key(id));
+        audio.levels = levels;
+        for id in audio.levels.keys() {
+            self.analyse_levels(&audio, id);
+        }
+        drop(audio);
         let state = self.state()?;
         tracing::debug!(
             target: "lumen_wasm",
@@ -902,6 +910,102 @@ mod tests {
         );
         controller.clear().expect("clear");
         assert_eq!(controller.plan_audio().expect("cleared"), None);
+    }
+
+    #[test]
+    fn the_preview_reads_the_levels_a_render_analyses() {
+        use lumen_engine::{
+            audio::{AudioBuffer, AudioResolver, Band, analyse_levels},
+            error::MediaError,
+            media::{MediaIdentity, ResolvedMedia},
+        };
+
+        /// Interleaved stereo, decoded as a render's store decodes it.
+        #[derive(Debug, Clone)]
+        struct Decoded(Vec<f32>);
+        impl MediaStore for Decoded {
+            fn audio(&self, _: &str) -> Result<ResolvedMedia<dyn AudioResolver>, MediaError> {
+                Ok((MediaIdentity::unique(), Box::new(self.clone())))
+            }
+        }
+        impl AudioResolver for Decoded {
+            fn duration_seconds(&self) -> Option<f64> {
+                Some(self.0.len() as f64 / 2.0 / 48_000.0)
+            }
+            fn resolve_range(
+                &self,
+                start: u64,
+                frames: usize,
+            ) -> Result<std::sync::Arc<AudioBuffer>, MediaError> {
+                let frames = &self.0[(start as usize * 2).min(self.0.len())..]
+                    [..(frames * 2).min(self.0.len() - start as usize * 2)];
+                let channel = |at: usize| frames.iter().skip(at).step_by(2).copied().collect();
+                Ok(AudioBuffer::from_channels(vec![channel(0), channel(1)]).into())
+            }
+        }
+
+        // A 60 Hz burst at 0.2 s and an 8 kHz one at 0.6 s, each 0.1 s, in one second.
+        let samples: Vec<f32> = (0..48_000)
+            .flat_map(|n| {
+                let t = f64::from(n) / 48_000.0;
+                let hz = match t {
+                    0.2..0.3 => 60.0,
+                    0.6..0.7 => 8_000.0,
+                    _ => 0.0,
+                };
+                let value = (0.5 * (std::f64::consts::TAU * hz * t).sin()) as f32;
+                [value, value]
+            })
+            .collect();
+        let document = r#"{
+            "timeline": { "fps": 30, "duration_frames": 30 },
+            "render_settings": { "width": 8, "height": 4 },
+            "assets": { "song": "audio" },
+            "nodes": [
+                { "id": 1, "type": "background", "params": { "paint":
+                    "=rgb(255 * audio_level('song', time, 20, 200), 255 * audio_level('song', time, 4000), 0)"
+                } },
+                { "id": 2, "type": "media_output" }
+            ],
+            "connections": [{ "from_node": 1, "to_node": 2, "to_port": "source" }]
+        }"#;
+        let composition = lumen_engine::json::parse(document).unwrap();
+        let rendered = analyse_levels(&composition, &Decoded(samples.clone())).unwrap();
+        let rendered = &rendered["song"];
+        let low = Band {
+            low: 20.0,
+            high: 200.0,
+        };
+        assert!(rendered.at(low, 0.25) > 0.9 && rendered.at(low, 0.65) < 0.05);
+
+        // Sound the page sends before the composition loads, and after.
+        let before = controller(0);
+        before
+            .set_audio_source("song".to_string(), samples.clone())
+            .unwrap();
+        before.load_composition(document).unwrap();
+        assert_eq!(before.media.audio_levels("song").as_ref(), Some(rendered));
+        let after = controller(0);
+        after.load_composition(document).unwrap();
+        assert_eq!(after.media.audio_levels("song"), None);
+        after
+            .set_audio_source("song".to_string(), samples.clone())
+            .unwrap();
+        assert_eq!(after.media.audio_levels("song").as_ref(), Some(rendered));
+
+        // A movie's sound held by window is asked for whole.
+        let windowed = controller(0);
+        windowed.load_composition(document).unwrap();
+        windowed
+            .open_audio_source("song".to_string(), 48_000.0)
+            .unwrap();
+        windowed.plan_audio().unwrap();
+        assert_eq!(windowed.audio_windows("song").unwrap(), [0.0, 48_000.0]);
+        let mut audio = windowed.audio_mut().unwrap();
+        assert!(audio.mixer.add_window("song", 0, 48_000, samples));
+        windowed.analyse_levels(&audio, "song");
+        drop(audio);
+        assert_eq!(windowed.media.audio_levels("song").as_ref(), Some(rendered));
     }
 
     #[test]

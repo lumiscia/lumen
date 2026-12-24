@@ -878,6 +878,33 @@ fn validate_builtin_call(spec: &BuiltinSpec, args: &[ExprNode]) -> Result<(), Ex
                 return Err(error(FONT_STYLES.to_string()));
             }
         }
+        BuiltinFn::AudioLevel => {
+            if literal_string(&args[0]).is_none() {
+                return Err(error(
+                    "`source` must be an asset's name written as a literal, such as \
+                     `audio_level('music')`"
+                        .to_string(),
+                ));
+            }
+            let nyquist = crate::audio::NYQUIST_HZ;
+            let mut band = [0.0, nyquist];
+            for (hz, arg) in band.iter_mut().zip(args.iter().skip(2)) {
+                *hz = literal_number(arg)
+                    .filter(|hz| (0.0..=nyquist).contains(hz))
+                    .ok_or_else(|| {
+                        error(format!(
+                            "`low_hz` and `high_hz` must be numbers from 0 to {nyquist} written \
+                             as literals"
+                        ))
+                    })?;
+            }
+            if band[0] >= band[1] {
+                return Err(error(format!(
+                    "the band from {} Hz to {} Hz is empty: `low_hz` must be below `high_hz`",
+                    band[0], band[1]
+                )));
+            }
+        }
         BuiltinFn::Format => {
             if let Some(fill) = args.get(3)
                 && (static_kind(fill).is_some_and(|kind| kind != ValueKind::String)

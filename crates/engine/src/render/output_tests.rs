@@ -1491,3 +1491,40 @@ fn audio_stops_with_a_video_that_fails_or_is_cancelled() {
         (ErrorCode::Cancelled, true)
     );
 }
+
+#[test]
+fn a_range_reads_the_levels_a_full_render_reads() {
+    let setup = Setup::new();
+    let composition = parse_composition(&json!({
+        "timeline": { "fps": FPS, "duration_frames": FRAMES },
+        "render_settings": { "width": 16, "height": 16 },
+        "assets": { "voice.wav": "audio" },
+        "nodes": [
+            { "id": 1, "type": "background", "params": {
+                "paint": "=rgb(255 * audio_level('voice.wav'), 0, 0)"
+            } },
+            { "id": 2, "type": "media_output" }
+        ],
+        "connections": [{ "from_node": 1, "from_port": "output", "to_node": 2, "to_port": "source" }]
+    }))
+    .unwrap();
+    let frames = |start, end| {
+        let zip = setup.render(
+            &composition,
+            image_format(OutputFormat::PngSequence, range(Some(start), Some(end))),
+        );
+        read_zip(&zip)
+            .into_iter()
+            .map(|(_, png)| png)
+            .collect::<Vec<_>>()
+    };
+    let full = frames(0, FRAMES);
+    assert_eq!(frames(40, 44), full[40..44]);
+    // The voice ramps up over three seconds, so its level does too, to its loudest at the end.
+    let red = |frame: usize| {
+        let png = image::load_from_memory_with_format(&full[frame], image::ImageFormat::Png);
+        png.unwrap().to_rgba8().get_pixel(8, 8).0[0]
+    };
+    let reds: Vec<_> = [12, 36, 60, 71].map(red).into();
+    assert!(reds.is_sorted() && reds[3] >= 250, "{reds:?}");
+}

@@ -1,4 +1,5 @@
 import {
+  audioLevel,
   expr,
   fn,
   hex,
@@ -26,6 +27,7 @@ export const expressions = {
   ...engineExpressions,
   text_width: textWidth,
   text_height: textHeight,
+  audio_level: audioLevel,
   prop,
   when,
   node,

@@ -5,7 +5,7 @@ use std::{
 };
 
 use lumen_engine::{
-    audio::AudioResolver,
+    audio::{AudioResolver, SourceLevels},
     error::{MediaError, MediaFailure},
     media::{
         AssetKind, CpuMediaFrame, FileKind, FileResolver, FontResolver, FrameRequirements,
@@ -380,6 +380,8 @@ struct WasmMediaStoreInner {
     images: RwLock<HashMap<String, StoredImage>>,
     videos: RwLock<VideoStore>,
     text: TextSession,
+    /// What `audio_level` reads, by source, as the preview's audio analyses it.
+    levels: RwLock<HashMap<String, Arc<SourceLevels>>>,
 }
 
 impl WasmMediaStore {
@@ -408,6 +410,11 @@ impl WasmMediaStore {
         videos.ahead.clear();
         videos.pending.clear();
         drop(videos);
+        self.inner
+            .levels
+            .write()
+            .map_err(|_| "media store lock poisoned")?
+            .clear();
         self.inner
             .text
             .reset()
@@ -777,6 +784,23 @@ impl WasmMediaStore {
 }
 
 impl WasmMediaStore {
+    /// Holds `levels` as what `audio_level` reads of `source`, or drops what it read.
+    pub fn set_levels(&self, source: &str, levels: Option<SourceLevels>) {
+        if let Ok(mut held) = self.inner.levels.write() {
+            match levels {
+                Some(levels) => held.insert(source.to_string(), Arc::new(levels)),
+                None => held.remove(source),
+            };
+        }
+    }
+
+    /// Drops the levels of every source but those `keep` names.
+    pub fn retain_levels(&self, keep: impl Fn(&str) -> bool) {
+        if let Ok(mut held) = self.inner.levels.write() {
+            held.retain(|source, _| keep(source));
+        }
+    }
+
     /// The metadata of the video or image registered as `name`, read as `kind`, the kind the
     /// composition declares it as. Media registered as another kind isn't read.
     pub fn metadata(&self, name: &str, kind: AssetKind) -> Result<MediaMetadata, MediaError> {
@@ -895,6 +919,10 @@ impl MediaStore for WasmMediaStore {
             source,
             "the browser preview plays audio itself",
         ))
+    }
+
+    fn audio_levels(&self, source: &str) -> Option<Arc<SourceLevels>> {
+        self.inner.levels.read().ok()?.get(source).cloned()
     }
 
     fn text_session(&self) -> Option<&TextSession> {

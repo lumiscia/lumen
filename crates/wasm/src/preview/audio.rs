@@ -4,9 +4,12 @@
 #[cfg(target_arch = "wasm32")]
 mod source;
 
-use std::cell::RefMut;
+use std::{cell::RefMut, collections::BTreeMap};
 
-use lumen_engine::audio::{AudioPlan, PlanMixer};
+use lumen_engine::{
+    audio::{AudioPlan, Band, LevelAnalyser, PlanMixer},
+    media::MediaStore,
+};
 use wasm_bindgen::prelude::*;
 
 use super::LumenPreviewController;
@@ -24,6 +27,8 @@ pub(super) struct PreviewAudio {
     pub(super) mixer: PlanMixer<PreviewSource>,
     /// Counts the plans the mixer has been given that differ from the one before.
     revision: u32,
+    /// The bands the loaded composition's `audio_level` calls read each source in.
+    pub(super) levels: BTreeMap<String, Vec<Band>>,
 }
 
 impl LumenPreviewController {
@@ -37,6 +42,26 @@ impl LumenPreviewController {
         self.audio
             .try_borrow_mut()
             .map_err(|_| JsValue::from_str("preview audio is busy"))
+    }
+
+    /// Analyses source `id` for `audio_level`, once the mixer holds all of it, unless the loaded
+    /// composition doesn't read it or its bands are analysed already.
+    pub(super) fn analyse_levels(&self, audio: &PreviewAudio, id: &str) {
+        let Some(bands) = audio.levels.get(id) else {
+            return;
+        };
+        let analysed = self.media.audio_levels(id);
+        if analysed.is_some_and(|levels| bands.iter().all(|band| levels.has(*band))) {
+            return;
+        }
+        let Some((frames, frame)) = audio.mixer.whole_source(id) else {
+            return;
+        };
+        let mut analyser = LevelAnalyser::new(bands);
+        for at in 0..frames {
+            analyser.push(frame(at));
+        }
+        self.media.set_levels(id, Some(analyser.finish()));
     }
 }
 
@@ -58,6 +83,10 @@ impl LumenPreviewController {
         if audio.mixer.set_plan(plan) {
             audio.revision = audio.revision.wrapping_add(1);
         }
+        let audio = &mut *audio;
+        for id in audio.levels.keys() {
+            audio.mixer.want_whole(id);
+        }
         Ok((!audio.mixer.plan().segments.is_empty()).then_some(audio.revision))
     }
 
@@ -70,15 +99,21 @@ impl LumenPreviewController {
         id: String,
         samples: js_sys::Float32Array,
     ) -> Result<(), JsValue> {
-        self.audio_mut()?
+        let mut audio = self.audio_mut()?;
+        self.media.set_levels(&id, None);
+        audio
             .mixer
-            .set_source(id, PreviewSource::new(samples));
+            .set_source(id.clone(), PreviewSource::new(samples));
+        self.analyse_levels(&audio, &id);
         Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_audio_source(&self, id: String, samples: Vec<f32>) -> Result<(), JsValue> {
-        self.audio_mut()?.mixer.set_source(id, samples);
+        let mut audio = self.audio_mut()?;
+        self.media.set_levels(&id, None);
+        audio.mixer.set_source(id.clone(), samples);
+        self.analyse_levels(&audio, &id);
         Ok(())
     }
 
@@ -88,6 +123,7 @@ impl LumenPreviewController {
     pub fn open_audio_source(&self, id: String, frames: f64) -> Result<(), JsValue> {
         let frames =
             Self::whole(frames).ok_or_else(|| JsValue::from_str("frames must be whole"))?;
+        self.media.set_levels(&id, None);
         self.audio_mut()?.mixer.open_source(id, frames);
         Ok(())
     }
@@ -107,10 +143,10 @@ impl LumenPreviewController {
         let (Some(start), Some(end)) = (Self::whole(start), Self::whole(end)) else {
             return Err(JsValue::from_str("a window's start and end must be whole"));
         };
-        Ok(self
-            .audio_mut()?
-            .mixer
-            .add_window(id, start, end, PreviewSource::new(samples)))
+        let mut audio = self.audio_mut()?;
+        let held = (audio.mixer).add_window(id, start, end, PreviewSource::new(samples));
+        self.analyse_levels(&audio, id);
+        Ok(held)
     }
 
     /// The frames of the audio source `id` the plan plays that it doesn't hold yet, as `[start,
@@ -128,6 +164,7 @@ impl LumenPreviewController {
     /// Drops the audio source `id`, whose clips then play silent.
     #[wasm_bindgen(js_name = "removeAudioSource")]
     pub fn remove_audio_source(&self, id: &str) -> Result<(), JsValue> {
+        self.media.set_levels(id, None);
         self.audio_mut()?.mixer.remove_source(id);
         Ok(())
     }

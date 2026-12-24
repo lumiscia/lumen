@@ -260,6 +260,9 @@ export function createLumenPreviewWorkerHost({
   // The newest ask for the windows of each audio source the mixer holds by window. One is held
   // pending until the mixer has every window the loaded composition's plan plays.
   const audioWindowRequests = new Map<string, number>();
+  // The sources the loading or loaded composition's `audio_level` calls read, which the mixer
+  // analyses once it holds all of one.
+  let levelSources = new Set<string>();
   // The page's inputs, by name, as the last load left them.
   let inputs = new Map<string, PreviewInput>();
   const playbackFps = new PlaybackFpsMeter();
@@ -414,6 +417,7 @@ export function createLumenPreviewWorkerHost({
         requireLifecycle().clear();
         requireController().clear();
         audioWindowRequests.clear();
+        levelSources = new Set();
         // The page sends every source again for its next load.
         inputs = new Map();
         break;
@@ -434,6 +438,7 @@ export function createLumenPreviewWorkerHost({
         audioWindowRequests.delete(message.id);
         holdAudio(message.id, null);
         requireController().wasm.setAudioSource(message.id, message.samples);
+        if (levelSources.has(message.id)) runner.redraw();
         break;
       case "remove-audio-source":
         audioWindowRequests.delete(message.id);
@@ -452,6 +457,7 @@ export function createLumenPreviewWorkerHost({
       case "add-audio-window": {
         const { wasm } = requireController();
         wasm.addAudioWindow(message.id, message.start, message.end, message.samples);
+        if (levelSources.has(message.id)) runner.redraw();
         if (
           audioPlanned &&
           audioWindowRequests.has(message.id) &&
@@ -763,8 +769,16 @@ export function createLumenPreviewWorkerHost({
       const timing = new Set(Object.keys(inventory.timing ?? {}));
       // Picture metadata supplies the duration of a movie even when its sound is still loading.
       for (const dep of required) if (dep.kind === "video") timing.delete(dep.source);
+      levelSources = new Set(
+        inventory.media
+          .filter(({ uses }) =>
+            uses.some(({ at, kinds }) => at.type === "node" && kinds.includes("audio")),
+          )
+          .map(({ source }) => source),
+      );
+      // Sound that frames read the levels of is in before the first frame, as metadata is.
       const failure = await activeLifecycle.settled(
-        ({ kind, source }) => kind !== "audio" || timing.has(source),
+        ({ kind, source }) => kind !== "audio" || timing.has(source) || levelSources.has(source),
       );
       if (!isCurrent()) {
         return;

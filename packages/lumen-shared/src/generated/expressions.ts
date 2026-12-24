@@ -625,6 +625,19 @@ export function mediaFrames(name: Arg<string>): Expr<number> {
 }
 
 /**
+ * How loud the audio or video asset `source` is `time` seconds into it, from 0 to 1: the RMS of its
+ * sound over 50 ms centred on `time`, divided by that of its loudest 50 ms in the same band. `time`
+ * defaults to `time`; it counts in the source, so a clip that starts 2 s in reads
+ * `audio_level('music', time - 2)`. `low_hz` and `high_hz` limit it to a frequency band, as in
+ * `audio_level('music', time, 30, 150)` for a kick drum, and default to the whole range. Silence
+ * and times outside the source give 0. `source`, `low_hz` and `high_hz` are literals, and each
+ * source is analysed once before the first frame. Not in timing or audio expressions.
+ */
+export function audioLevel(source: Arg<string>, time?: Num, lowHz?: Num, highHz?: Num): Expr<number> {
+  return call("audio_level", [source, time, lowHz, highHz]);
+}
+
+/**
  * Quadratic ease-in.
  */
 export function inQuad(t: Num): Expr<number> {

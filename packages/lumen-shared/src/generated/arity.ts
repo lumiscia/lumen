@@ -54,6 +54,7 @@ export const builtinArity: Readonly<
   media_height: [1, 1],
   media_fps: [1, 1],
   media_frames: [1, 1],
+  audio_level: [1, 4],
   in_quad: [1, 1],
   out_quad: [1, 1],
   in_out_quad: [1, 1],

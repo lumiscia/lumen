@@ -1609,6 +1609,7 @@ fn gains_that_read_what_audio_has_no_value_for_are_rejected() {
         ("=glyph / 2", "reads `glyph`"),
         ("=instance / 2", "reads `instance`"),
         ("=text_width('hi') / 100", "measures text with `text_width`"),
+        ("=audio_level('tone')", "reads `audio_level`"),
         (
             "=prop('level')",
             "only available inside a composition template",

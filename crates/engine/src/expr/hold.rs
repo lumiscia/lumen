@@ -333,13 +333,13 @@ enum Rule {
     Shaped,
     /// Counts from the frame being evaluated.
     ReadsFrame,
-    /// Depends on the fonts loaded.
+    /// Depends on what the host has loaded: fonts, or the levels of a sound.
     Measured,
 }
 
 fn rule(builtin: BuiltinFn) -> Rule {
     match builtin {
-        BuiltinFn::TextWidth | BuiltinFn::TextHeight => Rule::Measured,
+        BuiltinFn::TextWidth | BuiltinFn::TextHeight | BuiltinFn::AudioLevel => Rule::Measured,
         BuiltinFn::Progress | BuiltinFn::Tween => Rule::ReadsFrame,
         BuiltinFn::Min
         | BuiltinFn::Max

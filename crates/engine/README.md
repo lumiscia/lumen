@@ -501,6 +501,19 @@ most about 3 hours (1,048,576 intervals) and holds at most 200,000 segments, whi
 gain adds one of every 512 samples to; past either, loading the preview fails with
 `audio.limit`.
 
+### Audio levels
+
+`audio_level('music', time, low_hz, high_hz)` reads how loud the audio or video asset `music` is
+`time` seconds into the source, from 0 to 1: the RMS over 50 ms centred on `time`, as a fraction
+of the loudest 50 ms of that source in the band, with the channels added as power. `time`
+defaults to the scope's `time` and the band to the whole range; times outside the source and
+silence give 0. The asset and band are literals. `audio::level_requests` lists what a composition
+reads, and a render's `LocalMediaStore::analyse_levels` decodes each source once, before the
+first frame, feeding `audio::LevelAnalyser`, a second-order Butterworth high-pass and low-pass per
+band with one level per 10 ms hop, interpolated linearly. The browser preview feeds the same
+analyser from the sound it decoded; a store that hasn't analysed a source reads 0 there
+(`MediaStore::audio_levels`). Audio gains and timing expressions can't call it.
+
 ## 3D depth and normals
 
 The [3D guide](../../docs/3d.md) covers the scene nodes; this section covers what `render_3d` can output besides colour.

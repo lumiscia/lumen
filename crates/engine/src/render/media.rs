@@ -1,12 +1,13 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, PoisonError, RwLock},
 };
 
 use crate::{
-    audio::AudioResolver,
+    audio::{AudioResolver, SourceLevels},
+    composition::Composition,
     error::{MediaError, MediaFailure},
     media::{
         Asset, AssetKind, AssetResolver, FfmpegAudioResolver, FfmpegResolverOptions,
@@ -43,6 +44,8 @@ pub struct LocalMediaStore {
     image_paths: RwLock<HashMap<String, String>>,
     fonts: FontCatalog,
     text: TextSession,
+    /// What `audio_level` reads, by source, from [`Self::analyse_levels`].
+    levels: BTreeMap<String, Arc<SourceLevels>>,
 }
 
 impl LocalMediaStore {
@@ -80,7 +83,14 @@ impl LocalMediaStore {
             image_paths: RwLock::new(HashMap::new()),
             fonts,
             text: TextSession::default(),
+            levels: BTreeMap::new(),
         }
+    }
+
+    /// Analyses each source `composition` reads with `audio_level`, before its first frame.
+    pub fn analyse_levels(&mut self, composition: &Composition) -> Result<(), MediaError> {
+        self.levels = crate::audio::analyse_levels(composition, self)?;
+        Ok(())
     }
 
     /// Makes a source that won't resolve say why. Only for a composition its own user runs, as
@@ -431,6 +441,10 @@ impl MediaStore for LocalMediaStore {
         let (path, identity) = self.stored_source(source, kind.into())?;
         let file = SceneFile::open(source, path, identity, label, limit)?;
         Ok((file.identity.clone(), Box::new(file)))
+    }
+
+    fn audio_levels(&self, source: &str) -> Option<Arc<SourceLevels>> {
+        self.levels.get(source).cloned()
     }
 
     fn text_session(&self) -> Option<&TextSession> {
