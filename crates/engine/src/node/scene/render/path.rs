@@ -1,0 +1,542 @@
+//! Draws the lit scene by path tracing: rays from the camera through each pixel, on through their
+//! reflections and the light bounced between surfaces, with the raster scene's own materials,
+//! lights, environment and tone mapping. It needs a device with ray queries, and draws the scenes
+//! [`unsupported`] finds nothing against.
+
+use std::{num::NonZeroU32, sync::LazyLock};
+
+use foldhash::HashMap;
+use lumen_3d::glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
+use lumen_gpu::{BufRef, MeshInstance, TriangleMesh};
+
+use super::*;
+use crate::gpu::frame_graph::dispatch_for;
+
+/// The most mesh buffers and textures a scene may read, as `path.wgsl`'s arrays are sized.
+const MAX_BUFFERS: u32 = 4096;
+const MAX_TEXTURES: u32 = 1024;
+/// No map, in [`GpuTraced::maps`].
+const NO_MAP: u32 = u32::MAX;
+
+/// Camera paths traced in one submission: one every pixel of 1080p traces 16 of, which takes a
+/// slow GPU well under the two seconds after which Windows resets it.
+const BATCH_PATHS: u64 = 16 * 1920 * 1080;
+
+/// The brightest exposed light a bounce brings, which keeps the rare path that finds a small
+/// bright thing from speckling the picture.
+const BRIGHTEST_BOUNCE: f32 = 10.0;
+
+/// Which rays an instance stops; keep in sync with `path.wgsl`.
+const MASK_SURFACE: u8 = 1;
+const MASK_CATCHER: u8 = 2;
+const MASK_SOLID_CASTER: u8 = 4;
+const MASK_CLEAR_CASTER: u8 = 8;
+
+const LAYOUT: &[LayoutEntry] = &[
+    LayoutEntry::compute(0, LayoutKind::Storage),
+    LayoutEntry::compute(1, LayoutKind::Storage),
+    LayoutEntry::compute(4, LayoutKind::Storage),
+    LayoutEntry::compute(23, LayoutKind::Storage),
+    LayoutEntry::compute(24, LayoutKind::Texture),
+    LayoutEntry::compute(25, LayoutKind::Texture),
+    LayoutEntry::compute(26, LayoutKind::Sampler),
+    LayoutEntry::compute(27, LayoutKind::Storage),
+    LayoutEntry::compute(29, LayoutKind::Storage),
+    LayoutEntry::compute(40, LayoutKind::RayScene),
+    LayoutEntry::compute(41, LayoutKind::Storage),
+    LayoutEntry::compute(42, LayoutKind::Storage),
+    LayoutEntry::compute(
+        43,
+        LayoutKind::Buffers(NonZeroU32::new(MAX_BUFFERS).unwrap()),
+    ),
+    LayoutEntry::compute(
+        44,
+        LayoutKind::Textures(NonZeroU32::new(MAX_TEXTURES).unwrap()),
+    ),
+    LayoutEntry::compute(45, LayoutKind::Sampler),
+    LayoutEntry::compute(46, LayoutKind::Sampler),
+    LayoutEntry::compute(47, LayoutKind::StorageTexture(COLOR_FORMAT)),
+    LayoutEntry::compute(48, LayoutKind::StorageTexture(COLOR_FORMAT)),
+    LayoutEntry::compute(49, LayoutKind::StorageTexture(COLOR_FORMAT)),
+];
+
+/// How a batch of samples is traced; keep in sync with `Path` in `path.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
+#[shader_layout(wgsl = "Path", source = SHADER.as_str())]
+pub(crate) struct GpuPath {
+    first_sample: u32,
+    samples: u32,
+    bounces: u32,
+    background: u32,
+    lens_radius: f32,
+    focus: f32,
+    blades: u32,
+    lens_turn: f32,
+    brightest: f32,
+    clear_casters: u32,
+    /// World width of a pixel's cone per unit of distance.
+    spread: f32,
+    _pad: u32,
+}
+
+/// One instance's row; keep in sync with `Traced` in `path.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
+#[shader_layout(wgsl = "Traced", source = SHADER.as_str())]
+pub(crate) struct GpuTraced {
+    tint: [f32; 3],
+    object: u32,
+    vertices: u32,
+    indices: u32,
+    data: u32,
+    double_sided: u32,
+    /// The raster, the base colour, metallic-roughness, normal and emissive maps, the metallic
+    /// raster, and the sheen's colour and roughness maps, a material's own rasters in place of
+    /// the maps they stand in for: each a texture's index with its sampling in the bits above.
+    maps: [u32; 8],
+}
+
+/// `path.wgsl` after the scene shader whose shading it calls. A bind group holding arrays takes no
+/// dynamic offsets, which uniforms have, so those are read as storage.
+static SHADER: LazyLock<String> = LazyLock::new(|| {
+    let scene = super::SHADER
+        .replace("var<uniform> globals", "var<storage, read> globals")
+        .replace("var<uniform> environment", "var<storage, read> environment");
+    format!(
+        "enable wgpu_ray_query;\nenable wgpu_binding_array;\n{scene}\n{}",
+        include_str!("path.wgsl")
+    )
+});
+
+pub(super) fn program() -> ComputeProgram {
+    ComputeProgram {
+        label: "scene-3d-path",
+        shader: &SHADER,
+        entry: "cs_path",
+        layout: LAYOUT,
+    }
+}
+
+/// Why `collected` can't be path traced on the recorder's device, if it can't.
+pub(super) fn unsupported(cx: &FrameCx<'_>, collected: &Collected) -> Option<&'static str> {
+    let limits = cx.rec.device().limits();
+    if !cx.rec.traces_rays()
+        || limits.max_binding_array_elements_per_shader_stage < MAX_BUFFERS + MAX_TEXTURES
+    {
+        return Some("the GPU or its driver doesn't support it");
+    }
+    collected.scene.objects.iter().find_map(|object| {
+        if object.first_joint.is_some() || object.morph.is_some() {
+            return Some("the scene has a skinned or morphed model");
+        }
+        if object.surface.projector.is_some() {
+            return Some("the scene has a projected texture");
+        }
+        if object.surface.shader.is_some() {
+            return Some("the scene has a surface shader");
+        }
+        let particles = object.instanced.is_some_and(|copies| {
+            matches!(
+                collected.lists[copies.list as usize].source,
+                CopySource::Particles(_)
+            )
+        });
+        particles.then_some("the scene has particles placed on the GPU")
+    })
+}
+
+/// Distinct values, numbered in the order they are first asked for.
+struct Table<T> {
+    list: Vec<T>,
+    index: HashMap<T, u32>,
+}
+
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            index: HashMap::default(),
+        }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> Table<T> {
+    fn at(&mut self, value: T) -> u32 {
+        *self.index.entry(value).or_insert_with(|| {
+            self.list.push(value);
+            self.list.len() as u32 - 1
+        })
+    }
+}
+
+/// The scene as rays read it.
+#[derive(Default)]
+struct TracedScene {
+    objects: Vec<GpuObject>,
+    map_uvs: Vec<GpuMapUv>,
+    instances: Vec<MeshInstance>,
+    /// One per instance.
+    rows: Vec<GpuTraced>,
+    buffers: Table<BufRef>,
+    textures: Table<TexRef>,
+    /// Whether some surface lets part of the light through its shadow.
+    clear_casters: bool,
+}
+
+impl TracedScene {
+    fn of(collected: &Collected, draws: &Draws<GpuMesh, TexRef>, camera_mirrored: bool) -> Self {
+        let mut traced = Self::default();
+        for row in &draws.rows {
+            traced.add(collected, row, camera_mirrored);
+        }
+        traced
+    }
+
+    fn add(&mut self, collected: &Collected, row: &Row, camera_mirrored: bool) {
+        let object = &collected.scene.objects[row.object];
+        let surface = &object.surface;
+        let index = self.objects.len() as u32;
+        self.objects.push(gpu_object(
+            object,
+            row,
+            &mut self.map_uvs,
+            &[],
+            camera_mirrored,
+        ));
+        if object.index_count == 0 {
+            return;
+        }
+        let mesh = TriangleMesh {
+            vertices: object.mesh.vertices,
+            indices: object.mesh.indices,
+            first_index: object.first_index,
+            index_count: object.index_count,
+            stride: size_of::<lumen_3d::Vertex>() as u32,
+        };
+        let textures = &mut self.textures;
+        let mut map = |map: &Option<Map<TexRef>>| {
+            map.map(|map| textures.at(map.texture) | sampling(&map.sampler))
+        };
+        let maps = &surface.maps;
+        let glossy = map(&maps.metallic_roughness);
+        let normal = map(&maps.normal);
+        let [base, emissive, sheen_color, sheen_roughness] = [
+            &maps.base_color,
+            &maps.emissive,
+            &maps.sheen_color,
+            &maps.sheen_roughness,
+        ]
+        .map(map);
+        let mut raster = |raster: Option<TexRef>| raster.map(|raster| textures.at(raster));
+        let nearest = u32::from(surface.nearest) * SAMPLE_NEAREST;
+        let slots = [
+            raster(surface.texture).map(|raster| raster | nearest),
+            base,
+            glossy.or(raster(surface.raster_maps.roughness)),
+            normal.or(raster(surface.raster_maps.normal)),
+            emissive,
+            raster(surface.raster_maps.metallic),
+            sheen_color,
+            sheen_roughness,
+        ];
+        let template = GpuTraced {
+            tint: [1.0; 3],
+            object: index,
+            vertices: self.buffers.at(mesh.vertices),
+            indices: self.buffers.at(mesh.indices),
+            data: object.mesh.data.map_or(0, |data| self.buffers.at(data)),
+            double_sided: u32::from(surface.double_sided),
+            maps: slots.map(|slot| slot.unwrap_or(NO_MAP)),
+        };
+        let mask = if surface.shadow_catcher {
+            MASK_CATCHER
+        } else if !surface.cast_shadows {
+            MASK_SURFACE
+        } else if surface.blending == Blending::Opaque {
+            MASK_SURFACE | MASK_SOLID_CASTER
+        } else {
+            self.clear_casters = true;
+            MASK_SURFACE | MASK_CLEAR_CASTER
+        };
+        let own = object.world * object.part.map_or(Mat4::IDENTITY, part_of_quad);
+        let mut place = |world: Mat4, tint: [f32; 3]| {
+            let Some(world) = with_thickness(world) else {
+                return;
+            };
+            let rows = world.transpose().to_cols_array();
+            self.instances.push(MeshInstance {
+                mesh,
+                rows: rows[..12].try_into().expect("three rows"),
+                mask,
+            });
+            self.rows.push(GpuTraced { tint, ..template });
+        };
+        let Some(copies) = object.instanced else {
+            return place(own, [1.0; 3]);
+        };
+        let CopySource::Placements(list) = &collected.lists[copies.list as usize].source else {
+            unreachable!("`unsupported` leaves out particles");
+        };
+        for copy in copies.first as usize..(copies.first + copies.count) as usize {
+            place(copies.parent * list.matrices()[copy] * own, list.tint(copy));
+        }
+    }
+}
+
+/// Reads a map's full-size texels unfiltered, in [`GpuTraced::maps`]; keep these in sync with
+/// `path.wgsl`. Bits 16 and 18 hold how the map wraps along U and V.
+const SAMPLE_NEAREST: u32 = 1 << 20;
+/// Reads only a map's full-size level.
+const SAMPLE_FULL_SIZE: u32 = 1 << 21;
+
+fn sampling(sampler: &Sampler) -> u32 {
+    let wrap = |wrap: Wrap| match wrap {
+        Wrap::Repeat => 0,
+        Wrap::MirroredRepeat => 1,
+        Wrap::ClampToEdge => 2,
+    };
+    let mut bits = wrap(sampler.wrap_u) << 16 | wrap(sampler.wrap_v) << 18;
+    if sampler.mag == Filter::Nearest {
+        bits |= SAMPLE_NEAREST;
+    }
+    if sampler.mipmap.is_none() {
+        bits |= SAMPLE_FULL_SIZE;
+    }
+    bits
+}
+
+/// The thinnest an instance may be, over its length.
+const THINNEST: f64 = 1e-5;
+
+/// `world`, given a little thickness where it flattens what it places, as rays only meet what they
+/// can be taken into the space of. `None` where it leaves nothing but a line.
+fn with_thickness(world: Mat4) -> Option<Mat4> {
+    let turn = Mat3::from_mat4(world).as_dmat3();
+    let longest = turn.x_axis.length().max(turn.y_axis.length());
+    let longest = longest.max(turn.z_axis.length());
+    // The directions, before `world` and after it, in which it is the thinnest.
+    let across = |m: DMat3| {
+        [
+            m.x_axis.cross(m.y_axis),
+            m.y_axis.cross(m.z_axis),
+            m.z_axis.cross(m.x_axis),
+        ]
+        .into_iter()
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+        .unwrap_or(DVec3::ZERO)
+    };
+    let after = across(turn);
+    let area = after.length();
+    if area <= THINNEST * longest * longest {
+        return None;
+    }
+    let determinant = turn.determinant();
+    if determinant.abs() >= THINNEST * longest * area {
+        return Some(world);
+    }
+    let before = across(turn.transpose()).normalize();
+    let thicken = |sign: f64| {
+        let push = after / area * (sign * THINNEST * longest);
+        let axis = |at: f64| push * at;
+        turn + DMat3::from_cols(axis(before.x), axis(before.y), axis(before.z))
+    };
+    let mut thick = thicken(1.0);
+    if (thick.determinant() < 0.0) != (determinant < 0.0) {
+        thick = thicken(-1.0);
+    }
+    let thick = Mat4::from_mat3(thick.as_mat3());
+    Some(Mat4::from_translation(world.w_axis.truncate()) * thick)
+}
+
+/// What takes the quad of image planes to the part of it that [`Object::part`] shows.
+fn part_of_quad([left, top, right, bottom]: [f32; 4]) -> Mat4 {
+    let (width, height) = (right - left, bottom - top);
+    Mat4::from_translation(Vec3::new(
+        left + 0.5 * width - 0.5,
+        0.5 - top - 0.5 * height,
+        0.0,
+    )) * Mat4::from_scale(Vec3::new(width, height, 1.0))
+}
+
+/// Draws the colour of `collected`, which [`unsupported`] finds nothing against, at `size`.
+pub(super) fn record(
+    cx: &mut FrameCx<'_>,
+    node: &Render3d,
+    params: &super::super::Render3dParams,
+    mut collected: Collected,
+    size: Size,
+) -> crate::Result<Raster> {
+    let background = params.environment_background && !params.environment_map.is_empty();
+    let environment =
+        super::super::environment::environment(cx, node.id, &params.environment_map, background)?;
+    let environment = environment.as_ref();
+    let camera = collected.scene.camera.unwrap_or_default();
+    let aspect = size.width as f32 / size.height.max(1) as f32;
+    mip_rasters(cx, &mut collected, &camera, aspect, size)?;
+    let draws = Draws::new(&collected.scene.objects, &camera.view())
+        .map_err(|error| render_error(node.id, error.to_string()))?;
+    let mut traced = TracedScene::of(&collected, &draws, lumen_3d::mirrors(&camera.world));
+    if traced.instances.is_empty() && !background {
+        return Ok(cx.transparent(size));
+    }
+    if traced.buffers.list.len() > MAX_BUFFERS as usize
+        || traced.textures.list.len() > MAX_TEXTURES as usize
+    {
+        return Err(render_error(
+            node.id,
+            format!(
+                "path tracing reads at most {} meshes and {MAX_TEXTURES} textures in a scene",
+                MAX_BUFFERS / 2
+            ),
+        ));
+    }
+
+    let lighting = scene_lighting(&collected.scene, environment.is_some());
+    let (rects, mut lights): (Vec<GpuLight>, Vec<GpuLight>) = lighting
+        .direct
+        .iter()
+        .map(|light| gpu_light(light, light.shadow.map(|_| 0)))
+        .partition(|light| light.kind == LIGHT_RECT);
+    let light_count = [lights.len() as u32, rects.len() as u32];
+    lights.extend(rects);
+    if lights.is_empty() {
+        lights.push(GpuLight::zeroed());
+    }
+    let lights = cx.rec.storage_parts(&[bytemuck::cast_slice(&lights)]);
+    let fog = linear_color(params.fog_color);
+    let globals = globals(&camera, aspect, light_count, &lighting, params, fog, 1);
+    let view_proj = camera.projection_matrix(aspect) * camera.view();
+    let seen = gpu_environment(environment, view_proj, params);
+
+    // Arrays and tables hold something even when the scene reads nothing from them.
+    let unread = cx.transparent(size).tex;
+    if traced.textures.list.is_empty() {
+        traced.textures.list.push(unread);
+    }
+    if traced.map_uvs.is_empty() {
+        traced.map_uvs.push(GpuMapUv::zeroed());
+    }
+    if traced.objects.is_empty() {
+        traced.objects.push(GpuObject::zeroed());
+    }
+    if traced.rows.is_empty() {
+        traced.rows.push(GpuTraced::zeroed());
+    }
+    if traced.buffers.list.is_empty() {
+        let (rec, cache) = cx.scene_cache();
+        traced.buffers.list.push(cache.environments.brdf(rec));
+    }
+
+    let sheen = draws.runs.iter().any(|run| run.key.sheen);
+    let bound = bind_environment(cx, environment, &seen, unread, lights, sheen);
+    let repeat = Sampler::default();
+    let map_sampler = cx
+        .rec
+        .sampler(sampler_key(&repeat), || sampler_descriptor(&repeat));
+    let raster_sampler = cx.rec.sampler(
+        super::super::mips::RASTER_SAMPLER,
+        super::super::mips::raster_sampler,
+    );
+    // The light, the colours shown as they are, and how much of the alpha those cover: the split
+    // targets of a view through a lens.
+    let targets = [(); 3].map(|()| {
+        cx.rec.acquire(
+            size,
+            COLOR_FORMAT,
+            lumen_gpu::TextureDesc::storage(size, COLOR_FORMAT).usage,
+        )
+    });
+    let shared = [
+        (0, cx.rec.storage_parts(&[bytemuck::bytes_of(&globals)])),
+        (
+            1,
+            cx.rec
+                .storage_parts(&[bytemuck::cast_slice(&traced.objects)]),
+        ),
+        (4, lights),
+        (23, cx.rec.storage_parts(&[bytemuck::bytes_of(&seen)])),
+        (24, Res::Tex(bound.map)),
+        (
+            25,
+            Res::Tex(environment.and_then(|map| map.background).unwrap_or(unread)),
+        ),
+        (26, Res::Sampler(bound.sampler)),
+        (27, bound.brdf),
+        (
+            29,
+            cx.rec
+                .storage_parts(&[bytemuck::cast_slice(&traced.map_uvs)]),
+        ),
+        (40, cx.rec.ray_scene(&traced.instances)),
+        (
+            42,
+            cx.rec.storage_parts(&[bytemuck::cast_slice(&traced.rows)]),
+        ),
+        (45, Res::Sampler(map_sampler)),
+        (46, Res::Sampler(raster_sampler)),
+        (47, Res::Tex(targets[0])),
+        (48, Res::Tex(targets[1])),
+        (49, Res::Tex(targets[2])),
+    ];
+
+    let perspective = match camera.projection {
+        Projection::Perspective { fov_y } => Some(fov_y),
+        Projection::Orthographic { .. } => None,
+    };
+    let (batches, samples) = batches(params.path_samples.clamp(1, 4096) as u32, size);
+    let path = GpuPath {
+        first_sample: 0,
+        samples,
+        bounces: params.path_bounces.clamp(0, 16) as u32,
+        background: u32::from(background),
+        lens_radius: perspective.map_or(0.0, |_| 0.5 * camera.lens.aperture),
+        focus: camera.lens.focus_distance,
+        blades: camera.lens.blades,
+        lens_turn: camera.lens.rotation,
+        brightest: BRIGHTEST_BOUNCE / globals.exposure.max(1e-6),
+        clear_casters: u32::from(traced.clear_casters),
+        spread: perspective.map_or(0.0, |fov_y| {
+            2.0 * (0.5 * fov_y).tan() / size.height.max(1) as f32
+        }),
+        _pad: 0,
+    };
+    let program = cx.program(&program())?;
+    let sums = LensSums::new(cx, size, true, false);
+    let view = LensView {
+        targets: &targets,
+        split: true,
+        traced_blur: path.lens_radius > 0.0,
+        supersample: 1,
+        tone_mapping: params.tone_mapping as u32,
+    };
+    let mut output = None;
+    for batch in 0..batches {
+        if batch > 0 {
+            cx.rec.split_submission();
+        }
+        let path = GpuPath {
+            first_sample: batch * samples,
+            ..path
+        };
+        let mut bindings = shared.to_vec();
+        bindings.extend([
+            (41, cx.rec.storage_parts(&[bytemuck::bytes_of(&path)])),
+            (43, cx.rec.buffer_list(traced.buffers.list.clone())),
+            (44, cx.rec.texture_list(traced.textures.list.clone())),
+        ]);
+        cx.dispatch(program, &bindings, dispatch_for(size));
+        output = sums.add(cx, &view, (batch as usize, batches as usize))?;
+    }
+    let (color, _) = output.expect("a last batch");
+    Ok(color)
+}
+
+/// How many submissions trace `samples` paths through each pixel, and how many each traces, the
+/// same in all of them.
+fn batches(samples: u32, size: Size) -> (u32, u32) {
+    let pixels = u64::from(size.width) * u64::from(size.height);
+    let most = (BATCH_PATHS / pixels.max(1)).clamp(1, 4096) as u32;
+    let batches = samples.div_ceil(most);
+    (batches, samples.div_ceil(batches))
+}

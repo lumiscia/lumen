@@ -1089,6 +1089,23 @@ pub struct Render3dParams {
     /// centre of the lens, sharp.
     #[meta(min = 1, max = 64, enforced_min, step = 1)]
     pub dof_samples: i64,
+    /// Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each
+    /// other, light bounces between them, and rect lights cast shadows that soften with distance.
+    /// It draws the same materials, lights, environment and lens, and antialiases and blurs with
+    /// `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
+    /// or a scene with skinned or morphed models, surface shaders, projected textures or GPU
+    /// particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`
+    /// warning. The browser preview always draws it that way, without one.
+    #[meta(constant)]
+    pub path_tracing: bool,
+    /// Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
+    /// grows with it. Halving the noise takes four times as many.
+    #[meta(min = 1, max = 4096, enforced_min, step = 1)]
+    pub path_samples: i64,
+    /// How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone,
+    /// without reflections.
+    #[meta(min = 0, max = 16, enforced_min, step = 1)]
+    pub path_bounces: i64,
     /// Exposure adjustment in stops before tone mapping.
     #[meta(step = 0.1)]
     pub exposure: f64,
@@ -1139,6 +1156,9 @@ impl Default for Render3dParams {
             height: 0,
             supersample: 2,
             dof_samples: 16,
+            path_tracing: false,
+            path_samples: 64,
+            path_bounces: 4,
             exposure: 0.0,
             tone_mapping: ToneMapping::None,
             environment: 1.0,

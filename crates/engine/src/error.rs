@@ -1213,6 +1213,11 @@ pub enum WarningKind {
     #[code("scene.matte_unused")]
     #[error("no object takes the matte `{name}`, so its channel of the matte output is 0")]
     MatteUnused { name: String },
+    /// A `render_3d` asks for `path_tracing` that its GPU or its scene can't be drawn with, so it
+    /// is drawn without.
+    #[code("scene.path_tracing_unavailable")]
+    #[error("drawn without path tracing, as {reason}")]
+    PathTracingUnavailable { reason: &'static str },
     /// A video's colour tags name a transfer or primaries the renderer doesn't convert, so it reads
     /// as SDR or BT.709 in their place, or an image's embedded ICC profile can't be honoured, so it
     /// reads as sRGB.
@@ -1278,7 +1283,9 @@ impl WarningKind {
         match self {
             Self::FontFallback { .. } => Some("text"),
             Self::NoOutlines { .. } => None,
-            Self::ShadowLimit { .. } | Self::MatteUnused { .. } => Some("render_3d"),
+            Self::ShadowLimit { .. }
+            | Self::MatteUnused { .. }
+            | Self::PathTracingUnavailable { .. } => Some("render_3d"),
             Self::UnsupportedColor { .. } | Self::ImageReduced { .. } => Some("media_in"),
             Self::ModelPrimitivesSkipped { .. } | Self::ModelVariantUnknown { .. } => {
                 Some("model_3d")
@@ -1301,6 +1308,7 @@ impl WarningKind {
             | Self::SilentComposition { name } => Some(name),
             Self::NoOutlines { .. }
             | Self::ShadowLimit { .. }
+            | Self::PathTracingUnavailable { .. }
             | Self::ModelPrimitivesSkipped { .. }
             | Self::ModelVariantUnknown { .. } => None,
         }

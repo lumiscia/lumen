@@ -22,8 +22,10 @@ struct Params {
     tone_mapping: u32,
     // 1 when views through a lens drew displayed colour beside their light.
     split: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // 1 when the lens has already blurred each view, whose cover target then holds in blue how
+    // bright its light was before.
+    traced_blur: u32,
+    _pad: u32,
 }
 
 // The colour or the first matte target.
@@ -86,6 +88,7 @@ fn lensed_at(id: vec2<u32>) -> Lensed {
     let ss = max(params.supersample, 1u);
     var light = vec4<f32>(0.0);
     var shown = vec4<f32>(0.0);
+    var bright = 0.0;
     for (var y = 0u; y < ss; y += 1u) {
         for (var x = 0u; x < ss; x += 1u) {
             let at = vec2<i32>(id * ss + vec2<u32>(x, y));
@@ -94,15 +97,23 @@ fn lensed_at(id: vec2<u32>) -> Lensed {
             var displayed = vec3<f32>(0.0);
             if (params.split != 0u) {
                 displayed = textureLoad(shown_tex, at, 0).rgb;
-                cover = max(drawn.a - textureLoad(cover_tex, at, 0).g, 0.0);
+                let covered = textureLoad(cover_tex, at, 0);
+                cover = max(drawn.a - covered.g, 0.0);
+                bright += covered.b;
             }
             light += vec4<f32>(drawn.rgb, cover);
-            shown += vec4<f32>(displayed + curve(drawn.rgb, cover), drawn.a);
+            if (params.traced_blur == 0u) {
+                displayed += curve(drawn.rgb, cover);
+            }
+            shown += vec4<f32>(displayed, drawn.a);
         }
     }
     let samples = f32(ss * ss);
     light /= samples;
     shown /= samples;
+    if (params.traced_blur != 0u) {
+        return Lensed(light, shown, bright / samples);
+    }
     let glow = spread(light.rgb, light.a);
     return Lensed(light, vec4<f32>(shown.rgb - glow, shown.a), brightest(glow));
 }

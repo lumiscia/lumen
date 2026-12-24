@@ -61,6 +61,8 @@ mod scene_models;
 #[cfg(feature = "3d")]
 mod scene_output;
 #[cfg(feature = "3d")]
+mod scene_paths;
+#[cfg(feature = "3d")]
 mod scene_planes;
 #[cfg(feature = "3d")]
 mod scene_projection;

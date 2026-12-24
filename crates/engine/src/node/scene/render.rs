@@ -24,6 +24,9 @@ use crate::node::{Deferred, DelegateEvalContext, DelegateEvaluable, required_inp
 use crate::node::{JsonNode, Node, NodeId, NodeKind, OutputPort};
 use std::borrow::Cow;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod path;
+
 pub(crate) const SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl");
 const RESOLVE_SHADER: &str = wgsl!(color, "tone.wgsl", "resolve.wgsl");
 const DEPTH_SHADER: &str = wgsl!("depth.wgsl");
@@ -788,7 +791,8 @@ struct ResolveParams {
     weight: f32,
     tone_mapping: u32,
     split: u32,
-    _pad: [u32; 2],
+    traced_blur: u32,
+    _pad: u32,
 }
 
 impl ResolveParams {
@@ -801,7 +805,8 @@ impl ResolveParams {
             weight: 1.0,
             tone_mapping: 0,
             split: 0,
-            _pad: [0; 2],
+            traced_blur: 0,
+            _pad: 0,
         }
     }
 }
@@ -1535,6 +1540,17 @@ impl Render3d {
             if std::mem::replace(&mut lit, true) {
                 continue;
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if color && may(&self.params.path_tracing) && programs.traces_rays() {
+                programs.compute(&path::program())?;
+                for program in &LENS_COLOR {
+                    programs.compute(program)?;
+                }
+                // Mattes beside a traced colour are drawn as they are without it.
+                if mattes == 0 {
+                    continue;
+                }
+            }
             let (shader, _, extra_targets) = lit_programs(mattes, false, false);
             programs.lit(nodes.rect_lights, |programs| {
                 for (depth, cull) in VARIANTS {
@@ -1941,6 +1957,16 @@ impl RecordNode for Render3d {
             return Ok(cx.transparent(size));
         }
         let draw = |cx: &mut FrameCx<'_>| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if color && params.path_tracing {
+                match path::unsupported(cx, &collected) {
+                    None => return self.record_traced(cx, &params, collected, size, mattes),
+                    Some(reason) => cx.warn(
+                        self.id,
+                        crate::error::WarningKind::PathTracingUnavailable { reason },
+                    ),
+                }
+            }
             self.record_lit(cx, &params, collected.into_owned(), size, (color, mattes))
         };
         let (color, matte) = match both {
@@ -1955,6 +1981,28 @@ impl RecordNode for Render3d {
 }
 
 impl Render3d {
+    /// [`Self::record_lit`] with the colour path traced beside mattes drawn as they always are.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_traced(
+        &self,
+        cx: &mut FrameCx<'_>,
+        params: &super::Render3dParams,
+        collected: Cow<'_, Collected>,
+        size: Size,
+        mattes: usize,
+    ) -> crate::Result<(Raster, Raster)> {
+        let matte = match mattes {
+            0 => cx.transparent(size),
+            _ => {
+                let collected = Collected::clone(&collected);
+                self.record_lit(cx, params, collected, size, (false, mattes))?
+                    .1
+            }
+        };
+        let color = path::record(cx, self, params, collected.into_owned(), size)?;
+        Ok((color, matte))
+    }
+
     /// Draws the lit scene `collected` holds at `size`, with the mattes of its first `mattes`
     /// matte names beside it, and returns the colour and the mattes, transparent for none. The
     /// draws always write colour, but only `want_color` resolves it, or sums it through the lens,
@@ -2256,6 +2304,7 @@ impl Render3d {
             let view = LensView {
                 targets: &targets,
                 split,
+                traced_blur: false,
                 supersample,
                 tone_mapping: params.tone_mapping as u32,
             };
@@ -2348,6 +2397,8 @@ struct LensSums {
 struct LensView<'a> {
     targets: &'a [TexRef],
     split: bool,
+    /// Whether the view is split and already blurred by the lens, as path tracing draws it.
+    traced_blur: bool,
     supersample: u32,
     tone_mapping: u32,
 }
@@ -2400,7 +2451,8 @@ impl LensSums {
                 weight: 1.0 / count as f32,
                 tone_mapping: view.tone_mapping,
                 split: u32::from(view.split),
-                _pad: [0; 2],
+                traced_blur: u32::from(view.traced_blur),
+                _pad: 0,
             }),
             index,
             last: index + 1 == count,

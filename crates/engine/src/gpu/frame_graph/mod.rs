@@ -356,6 +356,12 @@ impl Programs<'_> {
 
 #[cfg(feature = "3d")]
 impl<'a> Programs<'a> {
+    /// Whether the device can trace rays.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn traces_rays(&self) -> bool {
+        self.rec.traces_rays()
+    }
+
     /// The graph of the node building its programs.
     pub(crate) fn graph(&self) -> &'a crate::graph::Graph {
         self.graph.expect("a node builds its programs in its graph")

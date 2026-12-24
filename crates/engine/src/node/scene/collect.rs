@@ -70,7 +70,7 @@ pub(crate) fn storage_buffer(rec: &mut Recorder, label: &str, contents: &[u8]) -
         &wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: rec.mesh_usage(),
         },
     );
     rec.adopt_buffer(Arc::new(buffer))
