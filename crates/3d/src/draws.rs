@@ -221,6 +221,7 @@ mod tests {
             part: None,
             instanced: None,
             matte: None,
+            copy: None,
         }
     }
 

@@ -17,7 +17,8 @@ struct SurfaceInput {
     // Position in the object's own space, before its placement and any instance_3d copy or
     // particle places it, so a pattern stays on a moving object.
     local: vec3<f32>,
-    // The index of the instance_3d copy or particle being drawn, or 0 for an object drawn once.
+    // The index of the instance_3d copy or particle being drawn, as the copy's placement sees it,
+    // or 0 for an object drawn once. Of nested instance_3d nodes, the innermost one's copy.
     instance: u32,
 }
 

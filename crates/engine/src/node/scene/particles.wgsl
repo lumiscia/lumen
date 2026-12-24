@@ -50,7 +50,8 @@ struct Triangle {
 // Keep in sync with `Instance` in `scene.wgsl`.
 struct Instance {
     rows: array<vec4<f32>, 3>,
-    tint: vec4<f32>,
+    tint: vec3<f32>,
+    copy: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -148,7 +149,7 @@ fn random_direction() -> vec3<f32> {
 fn hidden() -> Instance {
     var out: Instance;
     out.rows = array<vec4<f32>, 3>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
-    out.tint = vec4<f32>(1.0);
+    out.tint = vec3<f32>(1.0);
     return out;
 }
 
@@ -239,6 +240,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         vec4<f32>(placed[0].y, placed[1].y, placed[2].y, position.y),
         vec4<f32>(placed[0].z, placed[1].z, placed[2].z, position.z),
     );
-    out.tint = vec4<f32>(1.0);
+    out.tint = vec3<f32>(1.0);
+    out.copy = slot;
     instances[slot] = out;
 }

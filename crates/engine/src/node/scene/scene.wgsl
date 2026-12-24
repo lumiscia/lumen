@@ -48,6 +48,8 @@ const FLAG_NORMAL_RASTER: u32 = 4194304u;
 const NO_EXTRAS: u32 = 0xffffffffu;
 // A run of objects drawn once, in `Run::first_instance`.
 const NO_INSTANCES: u32 = 0xffffffffu;
+// An object whose copies are drawn from a list, which gives each its index, in `Object::copy`.
+const COPY_FROM_LIST: u32 = 0xffffffffu;
 // Words of one morph target displacement: a position's, then a normal's.
 const MORPH_DELTA_WORDS: u32 = 6u;
 // The map slots, in the order of an object's rows of `map_uvs`.
@@ -153,6 +155,8 @@ struct Object {
     matte: u32,
     // With `FLAG_PROJECTED`, its row of `projectors`.
     projector: u32,
+    // The index of the copy it is, or `COPY_FROM_LIST` for the copy index of its instances.
+    copy: u32,
     // With `FLAG_PART`, the part of the textured quad drawn: its left, top, right and bottom
     // edges in its texture coordinates.
     part: vec4<f32>,
@@ -185,11 +189,12 @@ struct Run {
     views: u32,
 }
 
-// One copy of an instanced object: the rows of its affine placement, then the linear colour that
-// multiplies its base colour and emissive light. Its alpha is not read.
+// One copy of an instanced object: the rows of its affine placement, the linear colour that
+// multiplies its base colour and emissive light, and the copy's index in what placed it.
 struct Instance {
     rows: array<vec4<f32>, 3>,
-    tint: vec4<f32>,
+    tint: vec3<f32>,
+    copy: u32,
 }
 
 struct Light {
@@ -366,6 +371,8 @@ struct Posed {
     tint: vec3<f32>,
     // In the object's own space, after its morph targets and skin.
     local: vec3<f32>,
+    // The index of the copy drawn, or 0 for an object drawn once.
+    copy: u32,
 }
 
 fn data_vec3(at: u32) -> vec3<f32> {
@@ -410,16 +417,21 @@ fn posed(index: u32, copy: u32) -> Posed {
     var model = o.model;
     var turn = o.normal;
     var tint = vec3<f32>(1.0);
+    var copy_index = o.copy;
     if (run.first_instance != NO_INSTANCES) {
         let instance = instances[run.first_instance + copy];
         let rows = instance.rows;
         let placement = transpose(mat4x4<f32>(rows[0], rows[1], rows[2], vec4<f32>(0.0, 0.0, 0.0, 1.0)));
         model = run.parent * placement * o.model;
         turn = normal_turn(model);
-        tint = instance.tint.rgb;
+        tint = instance.tint;
+        if (copy_index == COPY_FROM_LIST) {
+            copy_index = instance.copy;
+        }
     }
     var out: Posed;
     out.tint = tint;
+    out.copy = copy_index;
     out.object = oi;
     out.world = model * position;
     out.local = position.xyz;

@@ -350,6 +350,9 @@ pub struct Object<M, T> {
     pub instanced: Option<Instanced>,
     /// The channel of the drawer's mattes the object's coverage goes to, if any.
     pub matte: Option<u8>,
+    /// For an object copied on its own as one of a list's copies, that copy's index in the list.
+    /// `None` for an object never copied, and one whose copies are drawn from a list, which says.
+    pub copy: Option<u32>,
 }
 
 /// How the copies of an instanced object face, from the sign of their placements' determinant.

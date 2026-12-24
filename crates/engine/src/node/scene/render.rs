@@ -681,7 +681,9 @@ pub(crate) struct GpuObject {
     pub(crate) matte: u32,
     /// The object's row of the projector table, with [`FLAG_PROJECTED`]; 0 otherwise.
     pub(crate) projector: u32,
-    _pad: [u32; 3],
+    /// The index of the copy the object is, or [`COPY_FROM_LIST`] for its instances' own.
+    pub(crate) copy: u32,
+    _pad: [u32; 2],
     /// [`Object::part`]'s edges, or the whole quad's.
     pub(crate) part: [f32; 4],
     /// The sheen's colour, then its roughness.
@@ -733,6 +735,8 @@ pub(crate) struct GpuRun {
 
 pub(crate) const NO_INSTANCES: u32 = u32::MAX;
 pub(crate) const NO_MATTE: u32 = u32::MAX;
+/// An object whose copies are drawn from a list, which gives each its index.
+const COPY_FROM_LIST: u32 = u32::MAX;
 
 /// One copy's row of an instance buffer, 64 bytes; keep in sync with `Instance` in `scene.wgsl`.
 #[repr(C)]
@@ -742,8 +746,10 @@ pub(crate) struct GpuInstance {
     /// The rows of the copy's placement, which is affine.
     pub(crate) rows: [[f32; 4]; 3],
     /// The linear colour that multiplies the copy's base colour and emissive light; white leaves
-    /// them as they are. The shader ignores its alpha.
-    pub(crate) tint: [f32; 4],
+    /// them as they are.
+    pub(crate) tint: [f32; 3],
+    /// The copy's index among those its `instance_3d` places, or a particle's slot.
+    pub(crate) copy: u32,
 }
 
 /// The rows of `placements`' instance buffer.
@@ -754,10 +760,10 @@ fn gpu_instances(placements: &super::collect::Placements) -> Vec<GpuInstance> {
         .enumerate()
         .map(|(index, placement)| {
             let rows = placement.transpose();
-            let [r, g, b] = placements.tint(index);
             GpuInstance {
                 rows: [rows.x_axis, rows.y_axis, rows.z_axis].map(Into::into),
-                tint: [r, g, b, 1.0],
+                tint: placements.tint(index),
+                copy: placements.copy(index),
             }
         })
         .collect()
@@ -1086,7 +1092,12 @@ fn gpu_object(
         unlit_shadows: surface.unlit_shadows,
         matte: object.matte.map_or(NO_MATTE, u32::from),
         projector: projector.unwrap_or(0) as u32,
-        _pad: [0; 3],
+        copy: object.copy.unwrap_or(if object.instanced.is_some() {
+            COPY_FROM_LIST
+        } else {
+            0
+        }),
+        _pad: [0; 2],
         part: object.part.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         sheen: [
             surface.sheen_color[0],

@@ -51,6 +51,8 @@ pub(crate) struct Placements {
     matrices: Vec<Mat4>,
     /// The tint of each copy, or `None` when all are white.
     tints: Option<Vec<Tint>>,
+    /// The index each copy had among those placed, or `None` when each is where it was placed.
+    copies: Option<Vec<u32>>,
     upright: u32,
     flat: u32,
     bounds: Mutex<Vec<CopiesBounds>>,
@@ -84,13 +86,14 @@ fn orientation(matrix: &Mat4) -> Option<Orientation> {
 }
 
 impl Placements {
-    /// The placements `matrices`, with their `tints` if any isn't white.
-    fn new(matrices: Vec<Mat4>, tints: Option<Vec<Tint>>) -> Self {
+    /// The placements `matrices`, with their `tints` if any isn't white, and the indices of the
+    /// copies they place if those aren't their order.
+    fn new(matrices: Vec<Mat4>, tints: Option<Vec<Tint>>, copies: Option<Vec<u32>>) -> Self {
         let orientations: Vec<Option<Orientation>> = matrices.iter().map(orientation).collect();
         let facing = |way| orientations.iter().filter(|&&of| of == Some(way)).count() as u32;
         let (upright, flat) = (facing(Orientation::Upright), facing(Orientation::Flat));
-        let (matrices, tints) = if upright as usize == matrices.len() {
-            (matrices, tints)
+        let (matrices, tints, copies) = if upright as usize == matrices.len() {
+            (matrices, tints, copies)
         } else {
             let order: Vec<usize> = [
                 Orientation::Upright,
@@ -106,11 +109,18 @@ impl Placements {
             (
                 order.iter().map(|&copy| matrices[copy]).collect(),
                 tints.map(|tints| order.iter().map(|&copy| tints[copy]).collect()),
+                Some(
+                    order
+                        .iter()
+                        .map(|&copy| copies.as_ref().map_or(copy as u32, |copies| copies[copy]))
+                        .collect(),
+                ),
             )
         };
         Self {
             matrices,
             tints,
+            copies,
             upright,
             flat,
             bounds: Mutex::default(),
@@ -128,6 +138,13 @@ impl Placements {
     /// The tint of copy `copy`, which is white where none is set.
     pub(crate) fn tint(&self, copy: usize) -> Tint {
         self.tints.as_ref().map_or(WHITE, |tints| tints[copy])
+    }
+
+    /// The index of copy `copy` among those placed.
+    pub(crate) fn copy(&self, copy: usize) -> u32 {
+        self.copies
+            .as_ref()
+            .map_or(copy as u32, |copies| copies[copy])
     }
 
     /// The placements facing each way that some do: where they start, how many there are, and
@@ -530,7 +547,7 @@ impl Collected {
                 self.add_copy(
                     inner,
                     &copied,
-                    (parent * *local, tint),
+                    (parent * *local, tint, placements.copy(index)),
                     (joint_base, weight_base),
                 );
             }
@@ -555,15 +572,14 @@ impl Collected {
         list
     }
 
-    /// Adds a copy of the objects of `inner` that `copied` picks, with its skins, placed by
+    /// Adds copy `copy` of the objects of `inner` that `copied` picks, with its skins, placed by
     /// `world` and coloured by `tint`, its joints and morph target weights starting at `bases` in
-    /// this scene's.
+    /// this scene's. An object copied before keeps the index of that innermost copy.
     fn add_copy(
         &mut self,
         inner: &Collected,
         copied: &[usize],
-        (world, tint): (Mat4, Tint),
-
+        (world, tint, copy): (Mat4, Tint, u32),
         (joint_base, weight_base): (usize, usize),
     ) {
         let first_skin = self.skins.len();
@@ -577,6 +593,7 @@ impl Collected {
             let mut object = inner.scene.objects[index].clone();
             object.world = world * object.world;
             object.center = world.transform_point3(object.center);
+            object.copy.get_or_insert(copy);
             let surface = &mut object.surface;
             for ((base, emissive), tint) in surface
                 .base_color
@@ -653,7 +670,7 @@ fn placements(
         }
     }
     let tinted = tints.iter().any(|&tint| tint != WHITE);
-    let placements = Arc::new(Placements::new(locals, tinted.then_some(tints)));
+    let placements = Arc::new(Placements::new(locals, tinted.then_some(tints), None));
     if keep {
         cx.keep_placements(node.id, count, placements.clone());
     }
@@ -692,7 +709,10 @@ fn flattened(
                 })
                 .collect()
         });
-        Placements::new(matrices, tints)
+        let copies = (0..outer.matrices().len())
+            .flat_map(|_| copied.clone().map(move |copy| list.copy(copy)))
+            .collect();
+        Placements::new(matrices, tints, Some(copies))
     });
     CopyList {
         key,

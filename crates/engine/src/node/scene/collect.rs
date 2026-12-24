@@ -800,6 +800,7 @@ fn solid_object(
         part: None,
         instanced: None,
         matte: None,
+        copy: None,
     };
     (object, Extent::Local(local))
 }
@@ -1421,6 +1422,7 @@ impl Collected {
                     part: None,
                     instanced: None,
                     matte: None,
+                    copy: None,
                 };
                 let extent = Extent::Local(UNIT_BOUNDS);
                 match faces {
@@ -1466,6 +1468,7 @@ impl Collected {
                         part: None,
                         instanced: None,
                         matte: None,
+                        copy: None,
                     };
                     match text.side_material {
                         None => self.push(node_id, object, Extent::Local(local)),
@@ -1601,6 +1604,7 @@ impl Collected {
                         part,
                         instanced: None,
                         matte: None,
+                        copy: None,
                     },
                     Extent::Local(local),
                 );
@@ -1869,6 +1873,7 @@ impl Collected {
                     part: None,
                     instanced: None,
                     matte: None,
+                    copy: None,
                 },
                 extent,
             );

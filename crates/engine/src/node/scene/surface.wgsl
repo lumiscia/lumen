@@ -34,7 +34,7 @@ struct SurfaceShadowOut {
     @location(10) depth: f32,
 }
 
-fn surface_varyings(vertex: Posed, copy: u32) -> SurfaceVsOut {
+fn surface_varyings(vertex: Posed) -> SurfaceVsOut {
     var out: SurfaceVsOut;
     out.clip = globals.view_proj * vertex.world;
     out.world = vertex.world.xyz;
@@ -45,24 +45,23 @@ fn surface_varyings(vertex: Posed, copy: u32) -> SurfaceVsOut {
     out.color = vertex.color;
     out.tint = vertex.tint;
     out.local = vertex.local;
-    out.copy = copy;
+    out.copy = vertex.copy;
     return out;
 }
 
 @vertex
 fn vs_surface(@builtin(vertex_index) index: u32, @builtin(instance_index) copy: u32) -> SurfaceVsOut {
-    return surface_varyings(posed(index, copy), copy);
+    return surface_varyings(posed(index, copy));
 }
 
 @vertex
 fn vs_surface_shadow(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> SurfaceShadowOut {
-    let copy = instance / run.views;
-    let vertex = posed(index, copy);
+    let vertex = posed(index, instance / run.views);
     let view = shadow_views[instance % run.views];
     let clip = view.view_proj * vertex.world;
     let scale = view.tile.zw - view.tile.xy;
     let offset = vec2<f32>(view.tile.x + view.tile.z - 1.0, 1.0 - view.tile.y - view.tile.w);
-    let v = surface_varyings(vertex, copy);
+    let v = surface_varyings(vertex);
     return SurfaceShadowOut(
         vec4<f32>(clip.xy * scale + offset * clip.w, clip.z, clip.w),
         v.world, v.normal, v.object, v.uv, v.uv1, v.color, v.tint, v.local, v.copy,

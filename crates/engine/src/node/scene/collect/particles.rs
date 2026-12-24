@@ -952,6 +952,7 @@ mod tests {
             &[
                 ("rows", offset_of!(GpuInstance, rows)),
                 ("tint", offset_of!(GpuInstance, tint)),
+                ("copy", offset_of!(GpuInstance, copy)),
             ],
         );
     }
