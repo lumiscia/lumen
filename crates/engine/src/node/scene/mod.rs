@@ -804,6 +804,10 @@ pub enum Light3dKind {
     Spot = 2,
     /// Lights every surface from all around, fully from above and at 35% from below.
     Ambient = 3,
+    /// A rectangle `width` by `height` centred on its position, shining from its face toward the
+    /// light's -Z: soft light that wraps around objects, and a rectangular highlight. Nothing
+    /// shows of it but its light; an unlit plane where it is shows it.
+    Rect = 4,
 }
 
 #[derive(Debug, Clone, lumen_macros::Delegate)]
@@ -815,9 +819,11 @@ pub struct Light3dParams {
     #[meta(role = "color")]
     pub color: [u8; 4],
     /// Unitless brightness multiplier; point and spot lights fall off with the square of distance.
+    /// A rect light's is spread over its area, so from afar it lights what is in front of it as
+    /// a point light of the same intensity does, whatever its size.
     #[meta(min = 0, step = 0.1)]
     pub intensity: f64,
-    /// Distance past which a point or spot light has no effect; 0 is unlimited.
+    /// Distance past which a point, spot or rect light has no effect; 0 is unlimited.
     #[meta(min = 0, step = 0.1)]
     pub range: f64,
     /// Full angle of a spot light's cone in degrees.
@@ -826,9 +832,17 @@ pub struct Light3dParams {
     /// Fraction of a spot light's cone, from its edge, that fades out.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub spot_softness: f64,
+    /// A rect light's width along its X, in world units, whatever the scale it is placed with.
+    #[meta(min = 0, step = 0.1)]
+    pub width: f64,
+    /// A rect light's height along its Y, in world units.
+    #[meta(min = 0, step = 0.1)]
+    pub height: f64,
     /// Casts shadows from objects that block it onto those behind them. A scene draws shadows for
     /// its first 8 lights that cast them, in the order its scene inputs are wired, and warns
-    /// about the rest. A spot light's shadows reach 170° across at most.
+    /// about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast
+    /// from its centre over as much of what is in front of it as the camera sees, up to 170°
+    /// across, as sharp as `shadow_softness` says rather than softer for a larger light.
     #[meta()]
     pub cast_shadows: bool,
     /// Width in world units over which shadow edges blur, up to 16 texels of the light's shadow
@@ -855,6 +869,8 @@ impl Default for Light3dParams {
             range: 0.0,
             spot_angle: 45.0,
             spot_softness: 0.2,
+            width: 1.0,
+            height: 1.0,
             cast_shadows: false,
             shadow_softness: 0.02,
             shadow_distance: 50.0,

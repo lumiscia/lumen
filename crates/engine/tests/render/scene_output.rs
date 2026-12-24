@@ -722,3 +722,50 @@ fn light_is_the_direct_light_after_shadows_and_albedo_the_base_colour() {
         "the shadowed ground's albedo is its white: {ground:?}"
     );
 }
+
+#[test]
+fn a_rect_light_gives_the_irradiance_of_its_form_factor_on_its_side_alone() {
+    use std::f32::consts::PI;
+    let view = GroundView::WHOLE;
+    // 2 by 1 units, a unit above the ground, its width along X and its height along Z.
+    let rect = |rotation: [f32; 3]| {
+        let params = json!({ "light": "rect", "intensity": 4, "width": 2, "height": 1,
+                             "position": [0, 1, 0], "rotation": rotation });
+        let nodes = view.nodes(vec![light(60, params)], json!({ "output": "light" }));
+        render_working_space(
+            &mut gpu().renderer(),
+            &declaring(json!(nodes)).into(),
+            0.0,
+            &TestMedia::default(),
+        )
+    };
+    // The form factor from a point to a rectangle a unit above it, from its foot out to `x` and
+    // `y`, signed by side.
+    let corner = |x: f32, y: f32| {
+        let (sx, sy) = ((1.0 + x * x).sqrt(), (1.0 + y * y).sqrt());
+        (x / sx * (y / sx).atan() + y / sy * (x / sy).atan()) / (2.0 * PI)
+    };
+    let form_factor = |x: f32, z: f32| {
+        let (x0, x1, z0, z1) = (-1.0 - x, 1.0 - x, -0.5 - z, 0.5 - z);
+        corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)
+    };
+    let world = |pixel: u32| ((pixel as f32 + 0.5) / SIZE.0 as f32 - 0.5) * view.height;
+    let down = rect([-90.0, 0.0, 0.0]);
+    for (x, z) in [(0.0, 0.0), (0.9, 0.4), (1.6, -0.8)] {
+        let (px, py) = view.pixel(x, z);
+        let lit = down[(py * SIZE.0 + px) as usize];
+        // Radiance 4 / 2 over the rectangle's area.
+        let expected = 2.0 * PI * form_factor(world(px), world(py));
+        assert!(
+            lit[..3]
+                .iter()
+                .all(|&channel| (channel - expected).abs() < 0.005 * expected),
+            "under ({x}, {z}): {lit:?}, expected {expected}"
+        );
+    }
+    let up = rect([90.0, 0.0, 0.0]);
+    assert!(
+        up.iter().all(|texel| texel[..3] == [0.0; 3]),
+        "a rect light lights nothing behind it"
+    );
+}

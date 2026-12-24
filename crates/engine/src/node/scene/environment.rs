@@ -32,12 +32,14 @@ struct Cached {
     last_used: u64,
 }
 
-/// Environment maps by their identity, and the split-sum table they are all lit with.
+/// Environment maps by their identity, the split-sum table they are all lit with, and the LTC
+/// table of rect lights.
 #[derive(Default)]
 pub(crate) struct EnvironmentCache {
     maps: HashMap<String, Cached>,
     bytes: u64,
     brdf: Option<BufRef>,
+    ltc: Option<BufRef>,
 }
 
 impl EnvironmentCache {
@@ -116,6 +118,14 @@ impl EnvironmentCache {
         })
     }
 
+    /// The table of `lumen_3d::ltc_table`, made once a scene has a rect light.
+    pub(super) fn ltc(&mut self, rec: &mut Recorder) -> BufRef {
+        *self.ltc.get_or_insert_with(|| {
+            let table = lumen_3d::ltc_table();
+            storage_buffer(rec, "lumen 3d ltc", bytemuck::cast_slice(&table))
+        })
+    }
+
     /// Frees maps, least recently drawn first, while the cache holds more than `budget` bytes,
     /// keeping those frame `tick` drew and those `kept` names.
     pub(super) fn trim(
@@ -156,8 +166,8 @@ impl EnvironmentCache {
             forget(rec, &cached.environment);
         }
         self.bytes = 0;
-        if let Some(brdf) = self.brdf.take() {
-            rec.forget_buffer(brdf);
+        for table in [self.brdf.take(), self.ltc.take()].into_iter().flatten() {
+            rec.forget_buffer(table);
         }
     }
 }

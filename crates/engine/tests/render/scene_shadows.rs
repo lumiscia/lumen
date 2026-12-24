@@ -46,6 +46,12 @@ fn each_kind_of_light_darkens_where_its_shadow_falls_and_nothing_else() {
             json!({ "light": "point", "intensity": 40, "position": [-3, 4, 0] }),
             spread,
         ),
+        (
+            "rect",
+            json!({ "light": "rect", "intensity": 40, "position": [-3, 4, 0],
+                    "rotation": [-45, -90, 0], "width": 0.5, "height": 0.5 }),
+            spread,
+        ),
     ];
     let media = TestMedia::default();
     for (name, params, shadow) in lights {

@@ -282,11 +282,7 @@ fn fs_surface_light(in: SurfaceVsOut) -> Shaded {
     let n = data_surface(f).normal;
     let face = lit_face(n, f.world_dx, f.world_dy);
     let receives = has(f.o.flags, FLAG_RECEIVE_SHADOWS);
-    var light = vec3<f32>(0.0);
-    for (var i = 0u; i < globals.light_count; i += 1u) {
-        let incoming = received(lights[i], in.world, n, face, receives, in.clip.xy);
-        light += incoming.radiance * max(dot(n, incoming.direction), 0.0);
-    }
+    let light = direct_light(in.world, n, face, receives, in.clip.xy);
     return Shaded(vec4<f32>(lumen_linear_to_working(light), 1.0), in.clip.z);
 }
 

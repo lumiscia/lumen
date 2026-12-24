@@ -1220,6 +1220,8 @@ fn read_lights(root: &Root) -> Result<Vec<Light>, ModelError> {
                 radiance,
                 position: Vec3::ZERO,
                 direction: Vec3::NEG_Z,
+                right: Vec3::X,
+                size: glam::Vec2::ZERO,
                 range: range.max(0.0),
                 cos_outer: outer.cos(),
                 cos_inner: inner.cos(),

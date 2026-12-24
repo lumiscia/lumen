@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use foldhash::HashMap;
-use lumen_3d::glam::{Mat4, Vec3};
+use lumen_3d::glam::{Mat4, Vec2, Vec3};
 use lumen_3d::model::{
     Material, Model, ModelError, ModelScene, Playback, Reach, SkinBounds, Texture,
 };
@@ -48,6 +48,8 @@ const MAX_SCENE_JOINTS: usize = 1 << 16;
 const MAX_SCENE_WEIGHTS: usize = 1 << 20;
 /// The shortest a directional light's shadows reach from the camera.
 const MIN_SHADOW_DISTANCE: f32 = 0.01;
+/// The narrowest a rect light's sides get, so that its intensity spreads over some area.
+const MIN_RECT_SIDE: f32 = 1e-3;
 
 /// A mesh's vertices and indices on the GPU, which the scene shader pulls vertices from, and what
 /// else a model's vertices hold, in 32-bit words: a skinned one's joints and weights from the
@@ -1622,20 +1624,31 @@ impl Collected {
             NodeKind::Light3d(light) => {
                 let params = light.params.eval(&ctx)?;
                 let [r, g, b, _] = linear_color(params.color);
+                let kind = match params.light {
+                    Light3dKind::Directional => LightKind::Directional,
+                    Light3dKind::Point => LightKind::Point,
+                    Light3dKind::Spot => LightKind::Spot,
+                    Light3dKind::Ambient => LightKind::Ambient,
+                    Light3dKind::Rect => LightKind::Rect,
+                };
+                let size = Vec2::new(params.width as f32, params.height as f32)
+                    .max(Vec2::splat(MIN_RECT_SIDE));
+                // A rect light's intensity is spread over its area.
+                let area = if kind == LightKind::Rect {
+                    size.x * size.y
+                } else {
+                    1.0
+                };
                 let light = Light::new(
-                    match params.light {
-                        Light3dKind::Directional => LightKind::Directional,
-                        Light3dKind::Point => LightKind::Point,
-                        Light3dKind::Spot => LightKind::Spot,
-                        Light3dKind::Ambient => LightKind::Ambient,
-                    },
-                    Vec3::new(r, g, b) * params.intensity as f32,
+                    kind,
+                    Vec3::new(r, g, b) * params.intensity as f32 / area,
                     parent * pose(&params.pose).matrix(),
                     params.range as f32,
                     params.spot_angle as f32,
                     params.spot_softness as f32,
                 );
                 self.scene.lights.push(Light {
+                    size,
                     shadow: params.cast_shadows.then(|| Shadow {
                         softness: (params.shadow_softness as f32).max(0.0),
                         distance: (params.shadow_distance as f32).max(MIN_SHADOW_DISTANCE),

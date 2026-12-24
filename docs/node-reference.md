@@ -1238,17 +1238,19 @@ Category: scene. Output: scene.
 
 Params:
 
-- **`cast_shadows`** (boolean; default `false`) Casts shadows from objects that block it onto those behind them. A scene draws shadows for its first 8 lights that cast them, in the order its scene inputs are wired, and warns about the rest. A spot light's shadows reach 170° across at most.
+- **`cast_shadows`** (boolean; default `false`) Casts shadows from objects that block it onto those behind them. A scene draws shadows for its first 8 lights that cast them, in the order its scene inputs are wired, and warns about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast from its centre over as much of what is in front of it as the camera sees, up to 170° across, as sharp as `shadow_softness` says rather than softer for a larger light.
 - **`color`** ([color](#type-color); default `[255,255,255,255]`) Light colour.
-- **`intensity`** (number, at least 0; default `3`) Unitless brightness multiplier; point and spot lights fall off with the square of distance.
-- **`light`** (`"directional"` | `"point"` | `"spot"` | `"ambient"`; default `"directional"`; literal only) Kind of light.
+- **`height`** (number, at least 0; default `1`) A rect light's height along its Y, in world units.
+- **`intensity`** (number, at least 0; default `3`) Unitless brightness multiplier; point and spot lights fall off with the square of distance. A rect light's is spread over its area, so from afar it lights what is in front of it as a point light of the same intensity does, whatever its size.
+- **`light`** (`"directional"` | `"point"` | `"spot"` | `"ambient"` | `"rect"`; default `"directional"`; literal only) Kind of light.
 - **`position`** ([number, number, number]; default `[0,0,0]`) Position in world units along X, Y and Z, in the parent's space.
-- **`range`** (number, at least 0; default `0`) Distance past which a point or spot light has no effect; 0 is unlimited.
+- **`range`** (number, at least 0; default `0`) Distance past which a point, spot or rect light has no effect; 0 is unlimited.
 - **`rotation`** ([number, number, number]; default `[-45,30,0]`) Rotation in degrees about X, Y and Z, applied as yaw about Y, then pitch about the turned X, then roll about the turned Z.
 - **`shadow_distance`** (number, at least 0.01; default `50`) How far from the camera, along its view, a directional light's shadows reach, fading out over the last tenth. Its shadow map spreads over what the camera sees of the scene up to here, so a larger distance trades sharpness for reach; a scene the camera sees nearer keeps its full sharpness.
 - **`shadow_softness`** (number, at least 0; default `0.02`) Width in world units over which shadow edges blur, up to 16 texels of the light's shadow map, which is up to 4096 texels across and shared among the shadow-casting lights. A wider blur costs no more to draw.
 - **`spot_angle`** (number, 0 to 179; default `45`) Full angle of a spot light's cone in degrees.
 - **`spot_softness`** (number, 0 to 1; default `0.2`) Fraction of a spot light's cone, from its edge, that fades out.
+- **`width`** (number, at least 0; default `1`) A rect light's width along its X, in world units, whatever the scale it is placed with.
 
 ## `material_3d`
 

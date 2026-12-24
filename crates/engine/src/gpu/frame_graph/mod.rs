@@ -266,6 +266,9 @@ pub(crate) struct Programs<'a> {
     shader_nodes: Vec<(NodeId, &'static str)>,
     /// The graph of the node building its programs.
     graph: Option<&'a crate::graph::Graph>,
+    /// The composition's blend space, which its programs are built for.
+    #[cfg(feature = "3d")]
+    blend: crate::composition::BlendSpace,
 }
 
 impl Programs<'_> {
@@ -356,6 +359,23 @@ impl<'a> Programs<'a> {
     /// The graph of the node building its programs.
     pub(crate) fn graph(&self) -> &'a crate::graph::Graph {
         self.graph.expect("a node builds its programs in its graph")
+    }
+
+    /// Builds with `build` the scene programs of a scene with rect lights, when `rect_lights`,
+    /// which compile their shading in.
+    #[cfg(feature = "3d")]
+    pub(crate) fn lit(
+        &mut self,
+        rect_lights: bool,
+        build: impl FnOnce(&mut Self) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        if !rect_lights {
+            return build(self);
+        }
+        self.rec.set_overrides(self.blend.rect_light_overrides());
+        let built = build(self);
+        self.rec.set_overrides(self.blend.pipeline_overrides());
+        built
     }
 }
 
@@ -738,6 +758,8 @@ impl FrameGraph {
             reads: OutputSet::default(),
             shader_nodes: Vec::new(),
             graph: None,
+            #[cfg(feature = "3d")]
+            blend: composition.blend_space(),
         };
         // The template of each of `programs.shader_nodes`.
         let mut shader_templates = Vec::new();
