@@ -104,7 +104,7 @@ export function defineComposition<
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = Record<never, never>,
   const TDefinitions extends readonly AnyCompositionDefinition[] = readonly [],
-  TTimeline extends TemplateTimelineInput | undefined = undefined,
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
 >(
   options: RootDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>,
 ): CompositionDefinition<
@@ -118,7 +118,7 @@ export function defineComposition<
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = Record<never, never>,
   const TDefinitions extends readonly AnyCompositionDefinition[] = readonly [],
-  TTimeline extends TemplateTimelineInput | undefined = undefined,
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
 >(
   options: CompositionDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>,
 ): CompositionDefinition<
