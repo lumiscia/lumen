@@ -791,8 +791,7 @@ struct ResolveParams {
     weight: f32,
     tone_mapping: u32,
     split: u32,
-    traced_blur: u32,
-    _pad: u32,
+    _pad: [u32; 2],
 }
 
 impl ResolveParams {
@@ -805,8 +804,7 @@ impl ResolveParams {
             weight: 1.0,
             tone_mapping: 0,
             split: 0,
-            traced_blur: 0,
-            _pad: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -1541,11 +1539,9 @@ impl Render3d {
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if color && may(&self.params.path_tracing) && programs.traces_rays() {
+            if color && may(&self.params.path_tracing) && programs.path_traces() {
                 programs.compute(&path::program())?;
-                for program in &LENS_COLOR {
-                    programs.compute(program)?;
-                }
+                programs.compute(&path::SHOW)?;
                 // Mattes beside a traced colour are drawn as they are without it.
                 if mattes == 0 {
                     continue;
@@ -2304,7 +2300,6 @@ impl Render3d {
             let view = LensView {
                 targets: &targets,
                 split,
-                traced_blur: false,
                 supersample,
                 tone_mapping: params.tone_mapping as u32,
             };
@@ -2397,8 +2392,6 @@ struct LensSums {
 struct LensView<'a> {
     targets: &'a [TexRef],
     split: bool,
-    /// Whether the view is split and already blurred by the lens, as path tracing draws it.
-    traced_blur: bool,
     supersample: u32,
     tone_mapping: u32,
 }
@@ -2451,8 +2444,7 @@ impl LensSums {
                 weight: 1.0 / count as f32,
                 tone_mapping: view.tone_mapping,
                 split: u32::from(view.split),
-                traced_blur: u32::from(view.traced_blur),
-                _pad: 0,
+                _pad: [0; 2],
             }),
             index,
             last: index + 1 == count,

@@ -3,11 +3,14 @@
 //! lights, environment and tone mapping. It needs a device with ray queries, and draws the scenes
 //! [`unsupported`] finds nothing against.
 
-use std::{num::NonZeroU32, sync::LazyLock};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, LazyLock},
+};
 
 use foldhash::HashMap;
 use lumen_3d::glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
-use lumen_gpu::{BufRef, MeshInstance, TriangleMesh};
+use lumen_gpu::{BufRef, MeshInstance, Recorder, TriangleMesh};
 
 use super::*;
 use crate::gpu::frame_graph::dispatch_for;
@@ -55,10 +58,75 @@ const LAYOUT: &[LayoutEntry] = &[
     ),
     LayoutEntry::compute(45, LayoutKind::Sampler),
     LayoutEntry::compute(46, LayoutKind::Sampler),
-    LayoutEntry::compute(47, LayoutKind::StorageTexture(COLOR_FORMAT)),
-    LayoutEntry::compute(48, LayoutKind::StorageTexture(COLOR_FORMAT)),
-    LayoutEntry::compute(49, LayoutKind::StorageTexture(COLOR_FORMAT)),
+    LayoutEntry::compute(47, LayoutKind::StorageReadWrite),
 ];
+
+/// Shows a traced frame.
+pub(super) const SHOW: ComputeProgram = ComputeProgram {
+    label: "scene-3d-path-show",
+    shader: RESOLVE_SHADER,
+    entry: "cs_traced",
+    layout: &[
+        LayoutEntry::compute(1, LayoutKind::Uniform),
+        LayoutEntry::compute(
+            2,
+            LayoutKind::StorageTexture(crate::gpu::WORKING_COLOR_FORMAT),
+        ),
+        LayoutEntry::compute(12, LayoutKind::Storage),
+    ],
+};
+
+/// The size of `Pixel` in `path.wgsl`.
+const PIXEL_BYTES: u64 = 48;
+
+/// Frames a size of traced frame is kept for after its last.
+const KEPT_FRAMES: u64 = 60;
+
+/// The buffers frames are traced into.
+#[derive(Default)]
+pub(crate) struct TracedFrames(Vec<TracedFrame>);
+
+struct TracedFrame {
+    size: Size,
+    buffer: BufRef,
+    used: u64,
+}
+
+impl TracedFrames {
+    pub(crate) fn release(&mut self, rec: &mut Recorder) {
+        for frame in self.0.drain(..) {
+            rec.forget_buffer(frame.buffer);
+        }
+    }
+
+    /// The buffer to trace a frame of `size` into.
+    fn buffer(&mut self, rec: &mut Recorder, tick: u64, size: Size) -> BufRef {
+        self.0.retain(|frame| {
+            let keep = frame.used + KEPT_FRAMES > tick;
+            if !keep {
+                rec.forget_buffer(frame.buffer);
+            }
+            keep
+        });
+        if let Some(frame) = self.0.iter_mut().find(|frame| frame.size == size) {
+            frame.used = tick;
+            return frame.buffer;
+        }
+        let buffer = rec.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lumen traced frame"),
+            size: PIXEL_BYTES * u64::from(size.width) * u64::from(size.height),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let buffer = rec.adopt_buffer(Arc::new(buffer));
+        self.0.push(TracedFrame {
+            size,
+            buffer,
+            used: tick,
+        });
+        buffer
+    }
+}
 
 /// How a batch of samples is traced; keep in sync with `Path` in `path.wgsl`.
 #[repr(C)]
@@ -77,6 +145,12 @@ pub(crate) struct GpuPath {
     clear_casters: u32,
     /// World width of a pixel's cone per unit of distance.
     spread: f32,
+    /// One over how many samples are traced in all, in the batch that ends them, and 1 before.
+    scale: f32,
+    size: [u32; 2],
+    near: f32,
+    far: f32,
+    perspective: u32,
     _pad: u32,
 }
 
@@ -118,12 +192,24 @@ pub(super) fn program() -> ComputeProgram {
     }
 }
 
+/// Whether `rec`'s device can path trace.
+pub(crate) fn traces(rec: &Recorder) -> bool {
+    let limits = rec.device().limits();
+    rec.traces_rays()
+        && limits.max_binding_array_elements_per_shader_stage >= MAX_BUFFERS + MAX_TEXTURES
+}
+
+/// Lets `rec` compile the shader as fast as it can be.
+pub(crate) fn trust(rec: &mut Recorder) {
+    if traces(rec) {
+        // SAFETY: `closest` and `passes` are all that trace, and initialize their queries first.
+        unsafe { rec.trust_ray_queries(&SHADER) };
+    }
+}
+
 /// Why `collected` can't be path traced on the recorder's device, if it can't.
 pub(super) fn unsupported(cx: &FrameCx<'_>, collected: &Collected) -> Option<&'static str> {
-    let limits = cx.rec.device().limits();
-    if !cx.rec.traces_rays()
-        || limits.max_binding_array_elements_per_shader_stage < MAX_BUFFERS + MAX_TEXTURES
-    {
+    if !traces(cx.rec) {
         return Some("the GPU or its driver doesn't support it");
     }
     collected.scene.objects.iter().find_map(|object| {
@@ -204,9 +290,6 @@ impl TracedScene {
             &[],
             camera_mirrored,
         ));
-        if object.index_count == 0 {
-            return;
-        }
         let mesh = TriangleMesh {
             vertices: object.mesh.vertices,
             indices: object.mesh.indices,
@@ -307,7 +390,7 @@ fn sampling(sampler: &Sampler) -> u32 {
 }
 
 /// The thinnest an instance may be, over its length.
-const THINNEST: f64 = 1e-5;
+const THINNEST: f64 = 1e-6;
 
 /// `world`, given a little thickness where it flattens what it places, as rays only meet what they
 /// can be taken into the space of. `None` where it leaves nothing but a line.
@@ -328,7 +411,7 @@ fn with_thickness(world: Mat4) -> Option<Mat4> {
     };
     let after = across(turn);
     let area = after.length();
-    if area <= THINNEST * longest * longest {
+    if area <= 1e-3 * THINNEST * longest * longest {
         return None;
     }
     let determinant = turn.determinant();
@@ -438,15 +521,9 @@ pub(super) fn record(
         super::super::mips::RASTER_SAMPLER,
         super::super::mips::raster_sampler,
     );
-    // The light, the colours shown as they are, and how much of the alpha those cover: the split
-    // targets of a view through a lens.
-    let targets = [(); 3].map(|()| {
-        cx.rec.acquire(
-            size,
-            COLOR_FORMAT,
-            lumen_gpu::TextureDesc::storage(size, COLOR_FORMAT).usage,
-        )
-    });
+    let tick = cx.tick();
+    let (rec, cache) = cx.scene_cache();
+    let pixels = cache.traced.buffer(rec, tick, size);
     let shared = [
         (0, cx.rec.storage_parts(&[bytemuck::bytes_of(&globals)])),
         (
@@ -475,9 +552,7 @@ pub(super) fn record(
         ),
         (45, Res::Sampler(map_sampler)),
         (46, Res::Sampler(raster_sampler)),
-        (47, Res::Tex(targets[0])),
-        (48, Res::Tex(targets[1])),
-        (49, Res::Tex(targets[2])),
+        (47, Res::Buffer(pixels)),
     ];
 
     let perspective = match camera.projection {
@@ -499,24 +574,24 @@ pub(super) fn record(
         spread: perspective.map_or(0.0, |fov_y| {
             2.0 * (0.5 * fov_y).tan() / size.height.max(1) as f32
         }),
+        scale: 1.0,
+        size: [size.width, size.height],
+        near: camera.near,
+        far: camera.far,
+        perspective: u32::from(perspective.is_some()),
         _pad: 0,
     };
     let program = cx.program(&program())?;
-    let sums = LensSums::new(cx, size, true, false);
-    let view = LensView {
-        targets: &targets,
-        split: true,
-        traced_blur: path.lens_radius > 0.0,
-        supersample: 1,
-        tone_mapping: params.tone_mapping as u32,
-    };
-    let mut output = None;
     for batch in 0..batches {
         if batch > 0 {
             cx.rec.split_submission();
         }
         let path = GpuPath {
             first_sample: batch * samples,
+            scale: match batch + 1 == batches {
+                true => 1.0 / (batches * samples) as f32,
+                false => 1.0,
+            },
             ..path
         };
         let mut bindings = shared.to_vec();
@@ -526,10 +601,22 @@ pub(super) fn record(
             (44, cx.rec.texture_list(traced.textures.list.clone())),
         ]);
         cx.dispatch(program, &bindings, dispatch_for(size));
-        output = sums.add(cx, &view, (batch as usize, batches as usize))?;
     }
-    let (color, _) = output.expect("a last batch");
-    Ok(color)
+    let output = cx.storage_target(size);
+    let shown = cx.rec.uniform(&ResolveParams {
+        first: u32::from(path.lens_radius == 0.0),
+        tone_mapping: params.tone_mapping as u32,
+        ..ResolveParams::pinhole(1, false)
+    });
+    let bindings = [(1, shown), (2, Res::Tex(output)), (12, Res::Buffer(pixels))];
+    let program = cx.program(&SHOW)?;
+    cx.dispatch(program, &bindings, dispatch_for(size));
+    Ok(Raster {
+        tex: output,
+        domain: TextureDomain::full_frame(size),
+        bounds: None,
+        reduced: None,
+    })
 }
 
 /// How many submissions trace `samples` paths through each pixel, and how many each traces, the

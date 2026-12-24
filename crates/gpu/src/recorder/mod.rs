@@ -332,6 +332,7 @@ pub struct RecorderStats {
 
 pub struct Recorder {
     rays: rays::Structures,
+    trusted_ray_queries: Vec<&'static str>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pipeline_cache: Option<wgpu::PipelineCache>,
     device: wgpu::Device,
@@ -398,6 +399,18 @@ impl Recorder {
         }
     }
 
+    /// Compiles `shader` without tracking whether each of its ray queries was initialized, which
+    /// makes tracing rays several times slower.
+    ///
+    /// # Safety
+    ///
+    /// `shader` must initialize every ray query before it uses it.
+    pub unsafe fn trust_ray_queries(&mut self, shader: &'static str) {
+        if !self.trusted_ray_queries.contains(&shader) {
+            self.trusted_ray_queries.push(shader);
+        }
+    }
+
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let limits = device.limits();
         Self {
@@ -406,6 +419,7 @@ impl Recorder {
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
             rays: Default::default(),
+            trusted_ray_queries: Vec::new(),
             frame: 0,
             entries: Vec::new(),
             free_slots: Vec::new(),

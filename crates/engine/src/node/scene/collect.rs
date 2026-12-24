@@ -132,6 +132,8 @@ pub(crate) struct SceneCache {
     pub(super) environments: super::environment::EnvironmentCache,
     pub(super) texts: super::text_mesh::TextMeshes,
     pub(super) solids: super::solid_mesh::SolidMeshes,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) traced: super::render::path::TracedFrames,
 }
 
 impl SceneCache {
@@ -151,6 +153,8 @@ impl SceneCache {
         self.environments.release(rec);
         self.texts.release(rec);
         self.solids.release(rec);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.traced.release(rec);
     }
 
     /// The bytes of models, environment maps and extruded meshes held, which are those of text,

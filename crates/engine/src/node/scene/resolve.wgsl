@@ -22,10 +22,8 @@ struct Params {
     tone_mapping: u32,
     // 1 when views through a lens drew displayed colour beside their light.
     split: u32,
-    // 1 when the lens has already blurred each view, whose cover target then holds in blue how
-    // bright its light was before.
-    traced_blur: u32,
-    _pad: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 // The colour or the first matte target.
@@ -88,7 +86,6 @@ fn lensed_at(id: vec2<u32>) -> Lensed {
     let ss = max(params.supersample, 1u);
     var light = vec4<f32>(0.0);
     var shown = vec4<f32>(0.0);
-    var bright = 0.0;
     for (var y = 0u; y < ss; y += 1u) {
         for (var x = 0u; x < ss; x += 1u) {
             let at = vec2<i32>(id * ss + vec2<u32>(x, y));
@@ -97,23 +94,15 @@ fn lensed_at(id: vec2<u32>) -> Lensed {
             var displayed = vec3<f32>(0.0);
             if (params.split != 0u) {
                 displayed = textureLoad(shown_tex, at, 0).rgb;
-                let covered = textureLoad(cover_tex, at, 0);
-                cover = max(drawn.a - covered.g, 0.0);
-                bright += covered.b;
+                cover = max(drawn.a - textureLoad(cover_tex, at, 0).g, 0.0);
             }
             light += vec4<f32>(drawn.rgb, cover);
-            if (params.traced_blur == 0u) {
-                displayed += curve(drawn.rgb, cover);
-            }
-            shown += vec4<f32>(displayed, drawn.a);
+            shown += vec4<f32>(displayed + curve(drawn.rgb, cover), drawn.a);
         }
     }
     let samples = f32(ss * ss);
     light /= samples;
     shown /= samples;
-    if (params.traced_blur != 0u) {
-        return Lensed(light, shown, bright / samples);
-    }
     let glow = spread(light.rgb, light.a);
     return Lensed(light, vec4<f32>(shown.rgb - glow, shown.a), brightest(glow));
 }
@@ -221,6 +210,46 @@ fn cs_color_last(@builtin(global_invocation_id) id: vec3<u32>) {
     let glow = spread(light.rgb, light.a);
     let color = min(glow + shown.rgb, vec3<f32>(1.0));
     store_color(id.xy, vec4<f32>(color, shown.a + max(brightest(glow) - bright, 0.0)));
+}
+
+// The mean of a pixel's paths; keep in sync with `path.wgsl`.
+struct TracedPixel {
+    // Exposed light, premultiplied by the alpha.
+    light: vec3<f32>,
+    alpha: f32,
+    // Colour shown as it is, and how much of the alpha it covers.
+    shown: vec3<f32>,
+    cover: f32,
+    // How bright each path's light shows on its own, and how much of everything above the shadows
+    // on catchers in front of it hide.
+    bright_shade: u32,
+}
+
+@group(0) @binding(12) var<storage, read> traced: array<TracedPixel>;
+
+// The traced frame, tone mapped as `cs_color_last` does the mean of a lens's views. What the lens
+// blurred past the edge of a surface glows as far as it is brighter than the paths were apart;
+// `first` is 1 for a pinhole, which blurs nothing.
+@compute @workgroup_size(8, 8, 1)
+fn cs_traced(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(output_tex);
+    if (outside(id.xy, size)) {
+        return;
+    }
+    let drawn = traced[id.y * size.x + id.x];
+    let bright_shade = unpack2x16float(drawn.bright_shade);
+    let light = max(drawn.light, vec3<f32>(0.0));
+    let cover = max(drawn.alpha - drawn.cover, 0.0);
+    let shade = clamp(bright_shade.y, 0.0, 1.0);
+    var alpha = drawn.alpha;
+    var glow = curve(light, cover);
+    if (params.first == 0u) {
+        glow = spread(light, cover);
+        alpha += max(brightest(glow) - bright_shade.x, 0.0);
+    }
+    alpha = min(alpha, 1.0);
+    let color = min(glow + drawn.shown, vec3<f32>(1.0)) * (1.0 - shade);
+    store_color(id.xy, vec4<f32>(color, alpha + (1.0 - alpha) * shade));
 }
 
 @compute @workgroup_size(8, 8, 1)

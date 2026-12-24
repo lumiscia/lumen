@@ -1,7 +1,7 @@
 //! What `render_3d` draws with `path_tracing`. Those tracing rays pass on a device that can't.
 
 use lumen_engine::composition::Composition;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::scene::{
     SIZE, every_pixel, flat, fox, fox_media, gradient, light, material, merge, plane, plate,
@@ -145,6 +145,60 @@ fn a_mirror_shows_what_stands_beside_it() {
             r > 235 && g < 5 && b < 5 && a == 255,
             "({x}, {y}): {r} {g} {b}"
         );
+    }
+}
+
+#[test]
+fn a_rect_light_lights_a_floor_the_same_however_its_paths_meet_it() {
+    if !traces_rays() {
+        return;
+    }
+    let scene = |render: Value, card: Value| {
+        let mut render = render;
+        render["environment"] = json!(0);
+        render["path_samples"] = json!(64);
+        let mut card_material = json!({ "color": "#000000", "cast_shadows": false });
+        card_material["opacity"] = card;
+        render_3d_with(
+            render,
+            vec![
+                material(20, json!({ "color": "#808080", "roughness": 0.3 })),
+                with_material(
+                    json!({ "id": 1, "type": "shape_3d", "params": { "size": [4, 4, 0.1] } }),
+                    20,
+                ),
+                // Between the floor and the light, and out of the camera's sight of the middle.
+                material(21, card_material),
+                with_material(
+                    json!({ "id": 2, "type": "shape_3d", "params": {
+                        "size": [1, 1, 0.001], "position": [0, 0.9, 1.2], "rotation": [-37, 0, 0] } }),
+                    21,
+                ),
+                light(
+                    3,
+                    json!({ "light": "rect", "position": [0, 1.5, 2], "rotation": [-37, 0, 0],
+                             "intensity": 10, "cast_shadows": true }),
+                ),
+                json!({ "id": 4, "type": "camera_3d", "params": { "far": 6 } }),
+                merge(5, &[1, 2, 3, 4], json!({})),
+            ],
+        )
+    };
+    let middle = |render: Value, card: f64| {
+        drawn(scene(render, json!(card)), &TestMedia::default()).pixel(32, 32)[0]
+    };
+    let rasterized = middle(json!({}), 1.0);
+    for bounces in [0, 1] {
+        for card in [0.01, 1.0] {
+            let traced = middle(
+                json!({ "path_tracing": true, "path_bounces": bounces }),
+                card,
+            );
+            assert!(
+                traced.abs_diff(rasterized) <= 4,
+                "{traced} with {bounces} bounces past a card of opacity {card}, not {rasterized}"
+            );
+        }
     }
 }
 

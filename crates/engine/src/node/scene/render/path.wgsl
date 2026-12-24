@@ -19,7 +19,24 @@ struct Path {
     clear_casters: u32,
     // World width of a pixel's cone per unit of distance.
     spread: f32,
+    // One over how many samples are traced in all, in the batch that ends them, and 1 before.
+    scale: f32,
+    size: vec2<u32>,
+    // How far along the view the camera sees, from and to.
+    near: f32,
+    far: f32,
+    perspective: u32,
     _pad: u32,
+}
+
+// The sum of a pixel's samples, and their mean once all are traced; `TracedPixel` in
+// `resolve.wgsl`.
+struct Pixel {
+    light: vec3<f32>,
+    alpha: f32,
+    shown: vec3<f32>,
+    cover: f32,
+    bright_shade: u32,
 }
 
 // What an instance of the ray scene draws: the object it is, its buffers among `meshes`, and what
@@ -45,12 +62,7 @@ struct Words {
 @group(0) @binding(44) var maps: binding_array<texture_2d<f32>, 1024>;
 @group(0) @binding(45) var map_sampler: sampler;
 @group(0) @binding(46) var show_sampler: sampler;
-// The mean of the samples, as a view through a lens draws them split: the exposed light, the
-// colours shown as they are, and in green how much of the alpha those cover, with how bright each
-// sample's light shows on its own in blue.
-@group(0) @binding(47) var light_output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(48) var shown_output: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(49) var cover_output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(47) var<storage, read_write> pixels: array<Pixel>;
 
 const MAP_RASTER: u32 = 0u;
 const MAP_BASE_COLOR: u32 = 1u;
@@ -69,6 +81,8 @@ const RAY_CLEAR: u32 = 8u;
 // Vertex words: position, normal and texture coordinates.
 const VERTEX_WORDS: u32 = 8u;
 const FAR: f32 = 1e30;
+// The most surfaces a path passes through where they are clear.
+const CLEAR_LAYERS: u32 = 256u;
 
 // Owen-scrambled Sobol points, a fresh pair of dimensions for each `random2` (Burley 2020).
 
@@ -525,8 +539,9 @@ fn aim_at(light: Light, position: vec3<f32>, u: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(normalize(aim), select(length(aim) * 0.999, FAR, parallel));
 }
 
-// The light `light` sends towards `v` off `s`, before shadows.
-fn from_light(light: Light, s: Surface, v: vec3<f32>, share: f32) -> Aim {
+// The light `light` sends towards `v` off `s`, before shadows. A rect light's is shared with the
+// bounce that may meet it when one `bounces` on.
+fn from_light(light: Light, s: Surface, v: vec3<f32>, share: f32, bounces: bool) -> Aim {
     let u = random2();
     let shadowed = light.shadow >= 0 && has(s.flags, FLAG_RECEIVE_SHADOWS);
     if (light.kind == LIGHT_RECT) {
@@ -537,7 +552,7 @@ fn from_light(light: Light, s: Surface, v: vec3<f32>, share: f32) -> Aim {
             return Aim();
         }
         let by_light = rect_density(light, l, t);
-        let by_bounce = density(s, v, l, share);
+        let by_bounce = select(0.0, density(s, v, l, share), bounces);
         let out = response(s, v, l) * light.radiance * rect_window(light, s.position)
             * (by_light / (by_light * by_light + by_bounce * by_bounce));
         return Aim(out, l, select(0.0, t * 0.999, shadowed));
@@ -600,6 +615,8 @@ struct Gathered {
     light: vec4<f32>,
     // Colour shown as it is, and how much of the pixel it covers.
     shown: vec4<f32>,
+    // How much of what a catcher stands before its shadow hides.
+    shade: f32,
 }
 
 fn behind(ndc: vec2<f32>) -> vec4<f32> {
@@ -609,36 +626,23 @@ fn behind(ndc: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(background(BackgroundOut(vec4<f32>(0.0), ndc)), 1.0);
 }
 
-fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
+// Follows `first`, which leaves the camera's near plane `from` along it and ends `limit` on.
+fn gather(first: Ray, ndc: vec2<f32>, before: f32, limit: f32) -> Gathered {
     var ray = first;
     var through = vec3<f32>(1.0);
     var light = vec3<f32>(0.0);
     var clear = 1.0;
     var cone = path.spread;
-    var travelled = 0.0;
-    // How densely the last bounce sent this ray.
-    var sent = 0.0;
-    var last = Surface();
+    var travelled = before;
     var depth = 0u;
-    for (var step = 0u; step < path.bounces + 12u; step += 1u) {
+    for (var step = 0u; step < path.bounces + CLEAR_LAYERS; step += 1u) {
         let primary = depth == 0u;
         let mask = select(RAY_SURFACES, RAY_SURFACES | RAY_CATCHERS, primary);
-        let hit = closest(ray, mask, FAR);
-        let missed = hit.kind == RAY_QUERY_INTERSECTION_NONE;
-        if (!primary) {
-            for (var i = globals.light_count; i < globals.light_count + globals.rect_lights; i += 1u) {
-                let t = meets_rect(lights[i], ray);
-                if (t > 0.0 && (missed || t < hit.t || lights[i].shadow < 0)) {
-                    let other = rect_density(lights[i], ray.direction, t);
-                    let share = sent * sent / (sent * sent + other * other);
-                    light += limited(through * lights[i].radiance * rect_window(lights[i], last.position) * share, depth);
-                }
-            }
-        }
-        if (missed) {
+        let hit = closest(ray, mask, select(FAR, max(before + limit - travelled, 0.0), primary));
+        if (hit.kind == RAY_QUERY_INTERSECTION_NONE) {
             if (primary) {
                 let seen = behind(ndc);
-                return Gathered(vec4<f32>(seen.rgb * globals.exposure, seen.a), vec4<f32>(0.0));
+                return Gathered(vec4<f32>(seen.rgb * globals.exposure, seen.a), vec4<f32>(0.0), 0.0);
             }
             light += limited(through * sky_light(ray.direction), depth);
             break;
@@ -653,13 +657,15 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
         if (primary) {
             clear = fog_transmittance(s.position);
             if (has(s.flags, FLAG_SHADOW_CATCHER)) {
+                if (s.alpha <= 0.0) {
+                    ray.origin = lift(s.position, -s.face);
+                    continue;
+                }
+                // It hides what is behind it but for the environment.
                 let got = caught(s, true);
                 let shade = select(0.0, 1.0 - got.y / got.x, got.x > 0.0) * s.alpha * clear;
                 let seen = behind(ndc);
-                return Gathered(
-                    vec4<f32>(seen.rgb * globals.exposure * (1.0 - shade), seen.a),
-                    vec4<f32>(0.0, 0.0, 0.0, select(shade, 0.0, seen.a > 0.0)),
-                );
+                return Gathered(vec4<f32>(seen.rgb * globals.exposure, seen.a), vec4<f32>(0.0), shade);
             }
             if (has(s.flags, FLAG_UNLIT)) {
                 var kept = 1.0;
@@ -670,9 +676,9 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
                 let color = (s.base + s.emissive) * kept;
                 let fog = vec4<f32>(globals.fog_color, 1.0) * (1.0 - clear);
                 if (has(s.flags, FLAG_RASTER)) {
-                    return Gathered(vec4<f32>(0.0), vec4<f32>(color, 1.0) * clear + fog);
+                    return Gathered(vec4<f32>(0.0), vec4<f32>(color, 1.0) * clear + fog, 0.0);
                 }
-                return Gathered(vec4<f32>(exposed(color), 1.0) * clear, fog);
+                return Gathered(vec4<f32>(exposed(color), 1.0) * clear, fog, 0.0);
             }
         }
         if (has(s.flags, FLAG_UNLIT)) {
@@ -692,7 +698,7 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
         }
         let from_there = lift(s.lifted, s.face);
         for (; i < end; i += 1u) {
-            let aim = from_light(lights[i], s, v, share);
+            let aim = from_light(lights[i], s, v, share, depth < path.bounces);
             if (all(aim.light <= vec3<f32>(0.0))) {
                 continue;
             }
@@ -706,7 +712,7 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
             break;
         }
         let next = bounce(s, v, share);
-        sent = density(s, v, next, share);
+        let sent = density(s, v, next, share);
         if (sent <= 0.0) {
             break;
         }
@@ -714,6 +720,21 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
         let strongest = max(through.x, max(through.y, through.z));
         if (strongest <= 0.0) {
             break;
+        }
+        // The rect lights the bounce meets, stopped by what stops their shadow rays.
+        for (var r = globals.light_count; r < count; r += 1u) {
+            let rect = lights[r];
+            let t = meets_rect(rect, Ray(s.position, next));
+            if (t <= 0.0) {
+                continue;
+            }
+            let other = rect_density(rect, next, t);
+            let weight = sent * sent / (sent * sent + other * other);
+            var open = 1.0;
+            if (rect.shadow >= 0 && has(s.flags, FLAG_RECEIVE_SHADOWS)) {
+                open = passes(from_there, next, t * 0.999);
+            }
+            light += limited(through * rect.radiance * rect_window(rect, s.position) * weight * open, depth + 1u);
         }
         if (depth >= 2u) {
             let keep = min(strongest, 0.95);
@@ -725,12 +746,12 @@ fn gather(first: Ray, ndc: vec2<f32>) -> Gathered {
         // A rough bounce sees texture as blurred as its lobe is wide.
         cone = max(cone, s.roughness * 0.25);
         ray = Ray(lift(s.lifted, s.face), next);
-        last = s;
         depth += 1u;
     }
     return Gathered(
         vec4<f32>(exposed(light), 1.0) * clear,
         vec4<f32>(globals.fog_color, 1.0) * (1.0 - clear),
+        0.0,
     );
 }
 
@@ -757,7 +778,7 @@ fn lens_point(u: vec2<f32>) -> vec2<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(light_output);
+    let size = path.size;
     if (id.x >= size.x || id.y >= size.y) {
         return;
     }
@@ -766,34 +787,57 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     var light = vec4<f32>(0.0);
     var shown = vec4<f32>(0.0);
     var bright = 0.0;
+    var shade = 0.0;
     for (var i = 0u; i < path.samples; i += 1u) {
         sample_index = path.first_sample + i;
         dimension = 0u;
         let place = (vec2<f32>(id.xy) + random2()) / vec2<f32>(size);
         let ndc = vec2<f32>(place.x * 2.0 - 1.0, 1.0 - place.y * 2.0);
         let near = environment.clip_to_world * vec4<f32>(ndc, 0.0, 1.0);
-        let far = environment.clip_to_world * vec4<f32>(ndc, 1.0, 1.0);
-        var ray = Ray(near.xyz / near.w, normalize(far.xyz / far.w - near.xyz / near.w));
-        if (path.lens_radius > 0.0) {
-            let along = path.focus / max(dot(ray.direction, -globals.camera_back), 1e-4);
-            let sharp = globals.camera_position + ray.direction * along;
-            let offset = lens_point(random2());
-            ray.origin = globals.camera_position + globals.camera_right * offset.x + globals.camera_up * offset.y;
-            ray.direction = normalize(sharp - ray.origin);
+        var ray = Ray(near.xyz / near.w, -globals.camera_back);
+        var before = 0.0;
+        if (path.perspective != 0u) {
+            ray.direction = normalize(ray.origin - globals.camera_position);
+            var from_lens = globals.camera_position;
+            if (path.lens_radius > 0.0) {
+                let along = path.focus / max(dot(ray.direction, -globals.camera_back), 1e-4);
+                let sharp = from_lens + ray.direction * along;
+                let offset = lens_point(random2());
+                from_lens += globals.camera_right * offset.x + globals.camera_up * offset.y;
+                ray.direction = normalize(sharp - from_lens);
+            }
+            before = path.near / max(dot(ray.direction, -globals.camera_back), 1e-4);
+            ray.origin = from_lens + ray.direction * before;
         }
-        let got = gather(ray, ndc);
+        let limit = (path.far - path.near) / max(dot(ray.direction, -globals.camera_back), 1e-4);
+        let got = gather(ray, ndc, before, limit);
         // One path that isn't a number would blacken its pixel.
         if (dot(got.light, got.light) + dot(got.shown, got.shown) < 1e30) {
             light += got.light;
             shown += got.shown;
+            shade += got.shade;
             let alone = tone_map(got.light.rgb, environment.tone_mapping);
             bright += max(alone.r, max(alone.g, alone.b));
         }
     }
-    light = min(light / f32(path.samples), vec4<f32>(6e4));
-    shown /= f32(path.samples);
-    let at = vec2<i32>(id.xy);
-    textureStore(light_output, at, vec4<f32>(light.rgb, light.a + shown.a));
-    textureStore(shown_output, at, vec4<f32>(shown.rgb, 0.0));
-    textureStore(cover_output, at, vec4<f32>(0.0, shown.a, bright / f32(path.samples), 0.0));
+    // The light's alpha takes in what the shown colours cover.
+    light.a += shown.a;
+    let at = id.y * size.x + id.x;
+    if (path.first_sample > 0u) {
+        let before = pixels[at];
+        let bright_shade = unpack2x16float(before.bright_shade);
+        light += vec4<f32>(before.light, before.alpha);
+        shown += vec4<f32>(before.shown, before.cover);
+        bright += bright_shade.x;
+        shade += bright_shade.y;
+    }
+    light *= path.scale;
+    shown *= path.scale;
+    pixels[at] = Pixel(
+        light.rgb,
+        light.a,
+        shown.rgb,
+        shown.a,
+        pack2x16float(vec2<f32>(bright, shade) * path.scale),
+    );
 }

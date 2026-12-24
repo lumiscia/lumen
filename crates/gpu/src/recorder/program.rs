@@ -314,9 +314,10 @@ impl Recorder {
             }
         }
         let device = &self.device;
+        let trusted = &self.trusted_ray_queries;
         let compiled = run_parallel(&needed_shaders, |&(shader, label)| {
             let scope = ValidationScope::push(device);
-            let module = static_module(device, label, shader);
+            let module = static_module(device, label, shader, trusted.contains(&shader));
             scope.finish().map(|()| module)
         });
         let new_modules: foldhash::HashMap<&'static str, Result<wgpu::ShaderModule>> =
@@ -982,7 +983,8 @@ impl Recorder {
             Some(module) => module,
             None => {
                 let scope = ValidationScope::push(&self.device);
-                let module = static_module(&self.device, label, shader);
+                let trusted = self.trusted_ray_queries.contains(&shader);
+                let module = static_module(&self.device, label, shader, trusted);
                 scope.finish()?;
                 module
             }
@@ -1076,7 +1078,8 @@ impl Recorder {
             Some(module) => module,
             None => {
                 let scope = ValidationScope::push(&self.device);
-                let module = static_module(&self.device, label, shader);
+                let trusted = self.trusted_ray_queries.contains(&shader);
+                let module = static_module(&self.device, label, shader, trusted);
                 scope.finish()?;
                 module
             }
@@ -1319,17 +1322,21 @@ fn run_parallel<T, R>(items: &[T], f: impl Fn(&T) -> R) -> Vec<R> {
     items.iter().map(f).collect()
 }
 
-/// A module of the engine's own `shader`. Tracking whether each ray query was initialized makes
-/// tracing rays several times slower, so it is left out; every other check stays.
-fn static_module(device: &wgpu::Device, label: &str, shader: &'static str) -> wgpu::ShaderModule {
+fn static_module(
+    device: &wgpu::Device,
+    label: &str,
+    shader: &'static str,
+    trusted: bool,
+) -> wgpu::ShaderModule {
     let checks = wgpu::ShaderRuntimeChecks {
-        ray_query_initialization_tracking: false,
+        ray_query_initialization_tracking: !trusted,
         ..wgpu::ShaderRuntimeChecks::checked()
     };
     let descriptor = wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader)),
     };
-    // SAFETY: The engine's shaders initialize every ray query before they use it.
+    // SAFETY: A shader is trusted through `Recorder::trust_ray_queries`, and otherwise every check
+    // stays.
     unsafe { device.create_shader_module_trusted(descriptor, checks) }
 }
