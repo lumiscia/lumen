@@ -637,6 +637,65 @@ fn curved_fades_mix_alike_whole_or_in_chunks() {
     assert_eq!(later, whole[50_000..80_000]);
 }
 
+/// A burst that takes a bed over full scale turns both channels down alike around it, a little
+/// ahead and behind, the same in any chunks and from any start, and leaves the rest untouched.
+#[test]
+fn a_peak_over_full_scale_is_turned_down_around_it() {
+    let stereo = |left: f32| {
+        AudioBuffer::from_channels(vec![vec![left; 2 * RATE], vec![left / 2.0; 2 * RATE]])
+    };
+    let provider = TestProvider::with(&[
+        ("bed", stereo(0.5)),
+        ("warm", stereo(0.5)),
+        ("hot", stereo(0.9)),
+    ]);
+    let bed = || audio_clip("bed", "bed", 0.0, 2.0, json!({}));
+    let burst = |source: &str| audio_clip("burst", source, 1.0, 0.1, json!({}));
+    let composition =
+        |clips| composition(&document(30.0, 60, Some(audio(clips)), json!({}), vec![]));
+    let whole =
+        |composition: &Composition| mix_stereo(composition, &provider, 0, 2 * RATE, 2 * RATE);
+
+    // Reaching full scale but not past it, the mix is the plain sum.
+    let [warm, _] = whole(&composition(vec![bed(), burst("warm")]));
+    let [bed_alone, _] = whole(&composition(vec![bed()]));
+    let [burst_alone, _] = whole(&composition(vec![burst("warm")]));
+    assert_eq!(warm[RATE + 2_400], 1.0);
+    assert!(
+        (warm.iter().zip(bed_alone.iter().zip(&burst_alone)))
+            .all(|(sum, (bed, burst))| *sum == bed + burst)
+    );
+
+    let hot = composition(vec![bed(), burst("hot")]);
+    let [left, right] = whole(&hot);
+    assert_eq!(
+        mix_stereo(&hot, &provider, 0, 2 * RATE, 4_801),
+        [left.clone(), right.clone()]
+    );
+    let partial = mix_stereo(&hot, &provider, RATE as u64 - 300, 6_000, 777);
+    assert_eq!(
+        partial,
+        [&left, &right].map(|channel| channel[RATE - 300..RATE + 5_700].to_vec())
+    );
+    assert!(left.iter().all(|sample| sample.abs() <= 1.0));
+    assert!(
+        left.iter()
+            .zip(&right)
+            .all(|(left, right)| *left == 2.0 * right),
+        "the image holds"
+    );
+    // The burst passes full scale 214 samples into its edge fade, and the gain reaches 10 ms
+    // either side of that.
+    assert_eq!(left[..RATE - 300], bed_alone[..RATE - 300]);
+    assert_eq!(left[RATE + 5_100..], bed_alone[RATE + 5_100..]);
+    assert!(left[RATE - 100] < 0.5, "it turns down ahead of the burst");
+    assert!(
+        (0.999..=1.0).contains(&left[RATE + 2_400]),
+        "{}",
+        left[RATE + 2_400]
+    );
+}
+
 #[test]
 fn speed_reverse_and_range_map_clip_time_onto_the_source() {
     let provider = TestProvider::with(&[("ramp", ramp(4.0))]);
@@ -2212,6 +2271,35 @@ fn mix_fixtures() -> Vec<MixCase> {
             overlap_sources(),
             1_000,
             4,
+        ),
+        mix_fixture(
+            "a peak over full scale turns the mix down around it",
+            root(
+                main(),
+                vec![
+                    clip("bed", 0.0, 1.0),
+                    audio_clip("burst", "up", 0.5, 0.05, json!({})),
+                ],
+            ),
+            vec![
+                ("tone", pattern.clone(), 96_000),
+                overlap_sources()[0].clone(),
+            ],
+            23_000,
+            4_000,
+        ),
+        mix_fixture(
+            "the mix is silent past the end of the timeline",
+            root(
+                main(),
+                vec![
+                    audio_clip("a", "up", 59.9, 1.0, json!({})),
+                    audio_clip("past", "up", 60.0, 1.0, json!({})),
+                ],
+            ),
+            overlap_sources(),
+            60 * RATE as u64 - 3_000,
+            3_000,
         ),
         mix_fixture(
             "a source shorter than its clip ends in silence",
