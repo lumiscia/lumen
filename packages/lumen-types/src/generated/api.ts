@@ -512,7 +512,7 @@ export const outputFiles = {
 } as const satisfies Readonly<Record<OutputFormat, { readonly contentType: string; readonly extension: string }>>;
 
 /** The version of the API these types describe: the OpenAPI document's `info.version`. */
-export const apiVersion = "0.8";
+export const apiVersion = "0.9";
 
 /**
  * Every route of the API: its method, its path with each parameter as `{name}`, and whether its

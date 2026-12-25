@@ -1,5 +1,26 @@
 # @lumiscia/lumen-cli
 
+## 0.9.0-beta.0
+
+### Minor Changes
+
+- f6dc380: `render` and `preview` resolve with the render's warnings in `diagnostics`, each with its code, so a script can act on a missing font or a skipped effect instead of reading stderr. `lumen render` and `lumen preview` take `--report <path>` to write the same warnings to a file as JSON.
+- a3f7c0b: `lumen render` and `lumen preview` download Open Image Denoise the first time a path traced render needs it, about 67 MB, and keep it in the user's cache folder. `LUMEN_OIDN_DOWNLOAD=0` turns that off.
+
+### Patch Changes
+
+- Updated dependencies [8afbfbd]
+- Updated dependencies [2ccbca9]
+- Updated dependencies [2f72934]
+- Updated dependencies [4c32884]
+- Updated dependencies [a69c364]
+- Updated dependencies [829922d]
+- Updated dependencies [17b017c]
+- Updated dependencies [f7d4cc7]
+- Updated dependencies [898fbd1]
+- Updated dependencies [e0814f8]
+  - @lumiscia/lumen-types@0.9.0-beta.0
+
 ## 0.8.3
 
 ### Patch Changes

@@ -1,5 +1,28 @@
 # @lumiscia/lumen-shared
 
+## 0.9.0-beta.0
+
+### Minor Changes
+
+- 8afbfbd: Add the `audio_level(source, time, low_hz, high_hz)` expression, which follows how loud an audio or video asset is at a time in it, overall or in a frequency band, so a param can pulse with a kick drum. Each source is analysed once before the first frame, renders and the browser preview read the same levels, and the SDK takes a typed asset: `e.audio_level(assets.music, e.time, 30, 150)`.
+- 25a8899: A definition that has a `timeline` types `template.timeline.duration_frames` as a number, whether it was set in frames or in seconds, so the lengths of a reel add up without a check. A definition without a timeline keeps an optional one. The document is unchanged.
+- 4c32884: `text_width(node(id), text)` and `text_height(node(id), text)` measure `text` as if it were the content of a `text` or `text_2d` node, with all the node's other params, so a caption's highlight can follow the words said so far without a hidden text node for each prefix: `=text_width(node(0), 'Good morning,')`. The text can be any string expression. Spans style parts of the node's own content, so the text takes the node's params alone. `textWidth(title, "Good")` and `textHeight(title, "Good")` in `@lumiscia/lumen-shared` build them, and take the second argument only with a node.
+- e0814f8: `material_3d` takes a WGSL surface `shader` and its `uniforms`. The shader's `fn surface(in: SurfaceInput, material: Surface) -> Surface` changes the base colour, alpha, metallic, roughness, normal and emission after the params and maps are read and before lighting, in colour, mattes, shadows and data outputs, on every object a material is wired into. `surfaceShader` in `@lumiscia/lumen-shared` appends the uniform struct from typed `uniforms` and makes the material.
+
+### Patch Changes
+
+- Updated dependencies [8afbfbd]
+- Updated dependencies [2ccbca9]
+- Updated dependencies [2f72934]
+- Updated dependencies [4c32884]
+- Updated dependencies [a69c364]
+- Updated dependencies [829922d]
+- Updated dependencies [17b017c]
+- Updated dependencies [f7d4cc7]
+- Updated dependencies [898fbd1]
+- Updated dependencies [e0814f8]
+  - @lumiscia/lumen-types@0.9.0-beta.0
+
 ## 0.8.3
 
 ### Patch Changes

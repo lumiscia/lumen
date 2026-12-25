@@ -1,5 +1,26 @@
 # @lumiscia/lumen-svelte
 
+## 0.9.0-beta.0
+
+### Patch Changes
+
+- Updated dependencies [13e99a3]
+- Updated dependencies [8afbfbd]
+- Updated dependencies [a3f7c0b]
+- Updated dependencies [2ccbca9]
+- Updated dependencies [2f72934]
+- Updated dependencies [4c32884]
+- Updated dependencies [cf335d6]
+- Updated dependencies [fa1353e]
+- Updated dependencies [cc17463]
+- Updated dependencies [a69c364]
+- Updated dependencies [829922d]
+- Updated dependencies [17b017c]
+- Updated dependencies [f7d4cc7]
+- Updated dependencies [898fbd1]
+- Updated dependencies [e0814f8]
+  - @lumiscia/lumen-preview@0.9.0-beta.0
+
 ## 0.8.3
 
 ### Patch Changes

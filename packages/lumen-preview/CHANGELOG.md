@@ -1,5 +1,39 @@
 # @lumiscia/lumen-preview
 
+## 0.9.0-beta.0
+
+### Minor Changes
+
+- 13e99a3: `render_3d` has `ambient_occlusion` and `ambient_occlusion_radius`, which darken corners, creases and the ground under objects where nearby surfaces keep out the light from all around. It is off by default.
+- 8afbfbd: Add the `audio_level(source, time, low_hz, high_hz)` expression, which follows how loud an audio or video asset is at a time in it, overall or in a frequency band, so a param can pulse with a kick drum. Each source is analysed once before the first frame, renders and the browser preview read the same levels, and the SDK takes a typed asset: `e.audio_level(assets.music, e.time, 30, 150)`.
+- a3f7c0b: `lumen render` and `lumen preview` download Open Image Denoise the first time a path traced render needs it, about 67 MB, and keep it in the user's cache folder. `LUMEN_OIDN_DOWNLOAD=0` turns that off.
+- 2ccbca9: Depth of field blurs highlights at their full brightness. `render_3d` averages the views through an open lens as light and tone maps them once averaged, so a lamp or a glint brighter than white blurs into a bright disc rather than a grey one, and still glows over a transparent background. Rasters shown unlit, such as video on an `image_plane_3d`, and the `fog_color` keep their exact colours, and what is in focus looks as it does through a pinhole. Renders without an open lens don't change.
+- 2f72934: `material_3d` takes `roughness_map`, `metallic_map` and `normal_map` rasters, and a `normal_scale` param, so a built-in shape, or a model with a wired material, can look like brushed metal or grained wood without exporting it as a glTF model. Each map reads its channels as a hex colour writes them, and the roughness and metallic maps' red multiplies `roughness` and `metallic`.
+- 4c32884: `text_width(node(id), text)` and `text_height(node(id), text)` measure `text` as if it were the content of a `text` or `text_2d` node, with all the node's other params, so a caption's highlight can follow the words said so far without a hidden text node for each prefix: `=text_width(node(0), 'Good morning,')`. The text can be any string expression. Spans style parts of the node's own content, so the text takes the node's params alone. `textWidth(title, "Good")` and `textHeight(title, "Good")` in `@lumiscia/lumen-shared` build them, and take the second argument only with a node.
+- cf335d6: Turn the audio mix down smoothly around peaks that would pass full scale, instead of clipping them, in renders and the preview alike. A mix that stays within full scale is unchanged, and the mix is silent from the end of the timeline.
+- fa1353e: `render_3d` has a `neutral` tone mapping, and it is the default. Light up to 0.8 and the colours of unlit surfaces look as they did, while brighter highlights roll off towards white instead of clipping. Set `tone_mapping` to `none` for the previous look.
+- cc17463: `path_tracing` works on AMD GPUs with hardware ray tracing.
+- a69c364: Path traced renders are denoised with Intel Open Image Denoise where it is installed, so 16 to 64 `path_samples` are often enough. `LUMEN_OIDN_DIR` names the folder holding it. Without it, the noise stays, with a `scene.denoiser_unavailable` warning; `path_denoise: false` turns denoising off.
+- 829922d: `path_tracing` draws skinned and morphed models, posed as they are without it.
+- 17b017c: Add `path_tracing` to `render_3d`, with `path_samples` and `path_bounces`: reflections between objects, light bouncing between surfaces and shadows that soften with distance, from the same scene nodes. On a GPU without hardware ray tracing, and in the browser preview, the scene is rasterized as before.
+- f7d4cc7: Add a `rect` kind of `light_3d`: a `width` by `height` area light that shines from one face, with soft wrapped light, a rectangular highlight and shadows.
+- 898fbd1: Keep the output of a `wgsl_shader` whose source can't read `lumen.time` or `lumen.frame` across frames, as for any node whose params and inputs hold still, instead of running it on every frame. A shader that reads either, or copies `lumen` whole, or is chosen by an expression, still runs every frame.
+- e0814f8: `material_3d` takes a WGSL surface `shader` and its `uniforms`. The shader's `fn surface(in: SurfaceInput, material: Surface) -> Surface` changes the base colour, alpha, metallic, roughness, normal and emission after the params and maps are read and before lighting, in colour, mattes, shadows and data outputs, on every object a material is wired into. `surfaceShader` in `@lumiscia/lumen-shared` appends the uniform struct from typed `uniforms` and makes the material.
+
+### Patch Changes
+
+- Updated dependencies [8afbfbd]
+- Updated dependencies [2ccbca9]
+- Updated dependencies [2f72934]
+- Updated dependencies [4c32884]
+- Updated dependencies [a69c364]
+- Updated dependencies [829922d]
+- Updated dependencies [17b017c]
+- Updated dependencies [f7d4cc7]
+- Updated dependencies [898fbd1]
+- Updated dependencies [e0814f8]
+  - @lumiscia/lumen-types@0.9.0-beta.0
+
 ## 0.8.3
 
 ### Patch Changes
