@@ -1089,13 +1089,13 @@ pub struct Render3dParams {
     /// centre of the lens, sharp.
     #[meta(min = 1, max = 64, enforced_min, step = 1)]
     pub dof_samples: i64,
-    /// Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each
-    /// other, light bounces between them, and rect lights cast shadows that soften with distance.
-    /// It draws the same materials, lights, environment and lens, and antialiases and blurs with
+    /// Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other,
+    /// light bounces between them, and rect lights cast shadows that soften with distance. It draws
+    /// the same materials, lights, environment and lens, and antialiases and blurs with
     /// `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
-    /// or a scene with surface shaders, projected textures or GPU
-    /// particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`
-    /// warning. The browser preview always draws it that way, without one.
+    /// or a scene with surface shaders, projected textures or GPU particles, the scene is drawn as
+    /// it is without, with a `scene.path_tracing_unavailable` warning. The browser preview always
+    /// draws it that way, without one.
     #[meta(constant)]
     pub path_tracing: bool,
     /// Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
