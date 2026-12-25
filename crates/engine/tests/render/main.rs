@@ -59,6 +59,7 @@ mod scene_mips;
 #[cfg(feature = "3d")]
 mod scene_models;
 #[cfg(feature = "3d")]
+mod scene_occlusion;
 mod scene_output;
 #[cfg(feature = "3d")]
 mod scene_paths;

@@ -3835,6 +3835,19 @@ export interface Render2dNode extends CompositionNodeBase<"render_2d"> {
 export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
   readonly params?: {
     /**
+     * How much corners, creases and the ground under objects darken where nearby surfaces keep out
+     * the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as
+     * they do. It is found from what the camera sees, so things out of view or behind others hide
+     * none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light
+     * reaches by itself and ignores it.
+     */
+    readonly ambient_occlusion?: ExpressionValue<number>;
+    /**
+     * How far away, in world units, a surface can be and still hide light with
+     * `ambient_occlusion`.
+     */
+    readonly ambient_occlusion_radius?: ExpressionValue<number>;
+    /**
      * Distance from the camera, in world units, that `depth` output maps to 1, and past which it
      * stays 1. 0 uses the camera's `far`, which spreads the 0 to 1 range thin over a scene much
      * nearer than it.
