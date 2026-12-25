@@ -3907,6 +3907,26 @@ export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
      */
     readonly output?: Render3dOutput;
     /**
+     * How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone,
+     * without reflections.
+     */
+    readonly path_bounces?: ExpressionValue<number>;
+    /**
+     * Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
+     * grows with it. Halving the noise takes four times as many.
+     */
+    readonly path_samples?: ExpressionValue<number>;
+    /**
+     * Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each
+     * other, light bounces between them, and rect lights cast shadows that soften with distance.
+     * It draws the same materials, lights, environment and lens, and antialiases and blurs with
+     * `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
+     * or a scene with skinned or morphed models, surface shaders, projected textures or GPU
+     * particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`
+     * warning. The browser preview always draws it that way, without one.
+     */
+    readonly path_tracing?: boolean;
+    /**
      * Renders this many times wider and taller, then averages down, to antialias edges. Shading
      * costs about its square, soft shadows far less: the samples of a pixel share its shadow
      * filter.

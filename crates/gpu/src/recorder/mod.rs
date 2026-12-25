@@ -14,6 +14,7 @@
 mod arena;
 mod pool;
 mod program;
+mod rays;
 mod submit;
 
 use std::{hash::Hash, sync::Arc};
@@ -27,6 +28,7 @@ pub use program::{
     RenderTargetSpec,
 };
 use program::{PendingProgram, ProgramKey, ProgramSlot, StaticShader};
+pub use rays::{MeshInstance, TriangleMesh};
 
 type Result<T, E = FrameError> = std::result::Result<T, E>;
 
@@ -133,10 +135,22 @@ pub struct BufRef(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Res {
     Tex(TexRef),
-    Uniform { offset: u32, size: u32 },
-    Storage { offset: u32, size: u32 },
+    Uniform {
+        offset: u32,
+        size: u32,
+    },
+    Storage {
+        offset: u32,
+        size: u32,
+    },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    /// Buffers from [`Recorder::buffer_list`], bound as an array.
+    Buffers(u32),
+    /// Textures from [`Recorder::texture_list`], bound as an array.
+    Textures(u32),
+    /// A scene from [`Recorder::ray_scene`].
+    RayScene(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +160,9 @@ enum KeyRes {
     Storage { offset: u32, size: u32 },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    Buffers(u32),
+    Textures(u32),
+    RayScene(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +212,9 @@ impl PassBindings {
                     Res::Storage { offset, size } => KeyRes::Storage { offset, size },
                     Res::Sampler(sampler) => KeyRes::Sampler(sampler),
                     Res::Buffer(buffer) => KeyRes::Buffer(buffer),
+                    Res::Buffers(list) => KeyRes::Buffers(list),
+                    Res::Textures(list) => KeyRes::Textures(list),
+                    Res::RayScene(scene) => KeyRes::RayScene(scene),
                 },
             );
         }
@@ -241,15 +261,19 @@ enum RecordedPass {
     Clear {
         texture: TexRef,
     },
+    /// Submits the passes before it apart from those after it.
+    Submit,
 }
 
 impl RecordedPass {
     /// Calls `visit` with every texture the pass reads or writes.
-    fn textures_mut(&mut self, mut visit: impl FnMut(&mut TexRef)) {
+    fn textures_mut(&mut self, lists: &mut [Vec<TexRef>], mut visit: impl FnMut(&mut TexRef)) {
         let mut bound = |bindings: &mut PassBindings| {
             for (_, res) in &mut bindings.entries[..bindings.count as usize] {
-                if let Res::Tex(tex) = res {
-                    visit(tex);
+                match res {
+                    Res::Tex(tex) => visit(tex),
+                    Res::Textures(list) => lists[*list as usize].iter_mut().for_each(&mut visit),
+                    _ => {}
                 }
             }
         };
@@ -279,6 +303,7 @@ impl RecordedPass {
                 visit(destination);
             }
             Self::Clear { texture } => visit(texture),
+            Self::Submit => {}
         }
     }
 }
@@ -306,6 +331,8 @@ pub struct RecorderStats {
 }
 
 pub struct Recorder {
+    rays: rays::Structures,
+    trusted_ray_queries: Vec<&'static str>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pipeline_cache: Option<wgpu::PipelineCache>,
     device: wgpu::Device,
@@ -336,6 +363,9 @@ pub struct Recorder {
     overrides: PipelineOverrides,
     samplers: Vec<(u64, wgpu::Sampler)>,
     buffers: Vec<Option<Arc<wgpu::Buffer>>>,
+    /// The frame's lists bound as arrays, each by one pass.
+    buffer_lists: Vec<Vec<BufRef>>,
+    texture_lists: Vec<Vec<TexRef>>,
     uniforms: Arena,
     storage: Arena,
     groups: Vec<Option<(wgpu::BindGroup, u64)>>,
@@ -369,6 +399,18 @@ impl Recorder {
         }
     }
 
+    /// Compiles `shader` without tracking whether each of its ray queries was initialized, which
+    /// makes tracing rays several times slower.
+    ///
+    /// # Safety
+    ///
+    /// `shader` must initialize every ray query before it uses it.
+    pub unsafe fn trust_ray_queries(&mut self, shader: &'static str) {
+        if !self.trusted_ray_queries.contains(&shader) {
+            self.trusted_ray_queries.push(shader);
+        }
+    }
+
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let limits = device.limits();
         Self {
@@ -376,6 +418,8 @@ impl Recorder {
             queue,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
+            rays: Default::default(),
+            trusted_ray_queries: Vec::new(),
             frame: 0,
             entries: Vec::new(),
             free_slots: Vec::new(),
@@ -394,6 +438,8 @@ impl Recorder {
             overrides: &[],
             samplers: Vec::new(),
             buffers: Vec::new(),
+            buffer_lists: Vec::new(),
+            texture_lists: Vec::new(),
             uniforms: Arena::new(
                 "lumen frame graph uniforms",
                 wgpu::BufferUsages::UNIFORM,
@@ -460,6 +506,15 @@ impl Recorder {
         self.abort_program_batch();
         self.frame += 1;
         self.passes.clear();
+        if !self.rays.scenes.is_empty() {
+            self.rays.scenes.clear();
+            self.purge_groups(|res| matches!(res, KeyRes::RayScene(_)));
+        }
+        if !self.buffer_lists.is_empty() || !self.texture_lists.is_empty() {
+            self.buffer_lists.clear();
+            self.texture_lists.clear();
+            self.purge_groups(|res| matches!(res, KeyRes::Buffers(_) | KeyRes::Textures(_)));
+        }
         self.frame_textures.clear();
         self.largest_texture = Size::new(0, 0);
         self.uniforms.cpu.clear();
@@ -655,8 +710,23 @@ impl Recorder {
 
     /// Lets go of an adopted buffer and the bind groups holding it.
     pub fn forget_buffer(&mut self, buffer: BufRef) {
+        self.rays
+            .meshes
+            .retain(|mesh, _| mesh.vertices != buffer && mesh.indices != buffer);
         self.buffers[buffer.0 as usize] = None;
         self.purge_groups(|res| matches!(res, KeyRes::Buffer(held) if *held == buffer));
+    }
+
+    /// `buffers`, to bind as an array in one pass of this frame.
+    pub fn buffer_list(&mut self, buffers: Vec<BufRef>) -> Res {
+        self.buffer_lists.push(buffers);
+        Res::Buffers(self.buffer_lists.len() as u32 - 1)
+    }
+
+    /// `textures`, to bind as an array in one pass of this frame.
+    pub fn texture_list(&mut self, textures: Vec<TexRef>) -> Res {
+        self.texture_lists.push(textures);
+        Res::Textures(self.texture_lists.len() as u32 - 1)
     }
 
     pub fn copy(&mut self, source: TexRef, destination: TexRef, origin: [u32; 2], size: Size) {
@@ -672,6 +742,12 @@ impl Recorder {
     pub fn clear(&mut self, texture: TexRef) {
         self.stats.clears += 1;
         self.passes.push(RecordedPass::Clear { texture });
+    }
+
+    /// Submits the passes recorded so far apart from the rest of the frame. A driver resets a
+    /// device whose one submission runs for seconds, so passes that long go in several.
+    pub fn split_submission(&mut self) {
+        self.passes.push(RecordedPass::Submit);
     }
 
     pub fn pass_count(&self) -> usize {

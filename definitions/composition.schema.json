@@ -10038,6 +10038,58 @@
                     "x-lumen-kind": "enum",
                     "x-lumen-type": "Render3dOutput"
                   },
+                  "path_bounces": {
+                    "anyOf": [
+                      {
+                        "maximum": 9223372036854775807,
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      {
+                        "$ref": "#/$defs/expression"
+                      }
+                    ],
+                    "default": 4,
+                    "description": "How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone,\nwithout reflections.",
+                    "title": "Path Bounces",
+                    "x-lumen-constraints": {
+                      "max": 16.0,
+                      "min": 0.0,
+                      "step": 1.0
+                    },
+                    "x-lumen-kind": "int",
+                    "x-lumen-readType": "number"
+                  },
+                  "path_samples": {
+                    "anyOf": [
+                      {
+                        "maximum": 9223372036854775807,
+                        "minimum": 1.0,
+                        "type": "integer"
+                      },
+                      {
+                        "$ref": "#/$defs/expression"
+                      }
+                    ],
+                    "default": 64,
+                    "description": "Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that\ngrows with it. Halving the noise takes four times as many.",
+                    "title": "Path Samples",
+                    "x-lumen-constraints": {
+                      "max": 4096.0,
+                      "min": 1.0,
+                      "step": 1.0
+                    },
+                    "x-lumen-kind": "int",
+                    "x-lumen-readType": "number"
+                  },
+                  "path_tracing": {
+                    "default": false,
+                    "description": "Path traces the colour, on GPUs with hardware ray tracing but AMD's: surfaces reflect each\nother, light bounces between them, and rect lights cast shadows that soften with distance.\nIt draws the same materials, lights, environment and lens, and antialiases and blurs with\n`path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU\nor a scene with skinned or morphed models, surface shaders, projected textures or GPU\nparticles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`\nwarning. The browser preview always draws it that way, without one.",
+                    "title": "Path Tracing",
+                    "type": "boolean",
+                    "x-lumen-kind": "bool",
+                    "x-lumen-readType": "boolean"
+                  },
                   "supersample": {
                     "anyOf": [
                       {

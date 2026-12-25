@@ -162,12 +162,18 @@ impl GpuSettings {
         Ok(opened)
     }
 
-    pub(crate) fn required_features(&self, _adapter: &wgpu::Adapter) -> wgpu::Features {
+    pub(crate) fn required_features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
+        let supported = adapter.features();
+        let mut features = wgpu::Features::empty();
+        // Tracing long paths has hung AMD GPUs, so they do without.
+        if supported.contains(RAY_TRACING) && adapter.get_info().vendor != AMD {
+            features |= RAY_TRACING;
+        }
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         if self.pipeline_cache.is_enabled() {
-            return _adapter.features() & wgpu::Features::PIPELINE_CACHE;
+            features |= supported & wgpu::Features::PIPELINE_CACHE;
         }
-        wgpu::Features::empty()
+        features
     }
 
     pub(crate) fn instance_descriptor(&self) -> wgpu::InstanceDescriptor {
@@ -274,6 +280,25 @@ impl GpuSettings {
     }
 }
 
+/// AMD's PCI vendor id.
+const AMD: u32 = 0x1002;
+
+/// What tracing rays through a scene of any number of meshes and textures needs of a device. A
+/// renderer's device has all of them or none.
+pub const RAY_TRACING: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY
+    .union(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    .union(wgpu::Features::BUFFER_BINDING_ARRAY)
+    .union(wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY)
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+    .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+
+/// Lets a device have [`RAY_TRACING`].
+pub(crate) fn experimental_features() -> wgpu::ExperimentalFeatures {
+    // SAFETY: Ray queries are the only experimental feature devices are made with, and only the
+    // engine's own shaders use them.
+    unsafe { wgpu::ExperimentalFeatures::enabled() }
+}
+
 impl Renderer {
     /// Creates a renderer with [`GpuSettings::from_env`].
     pub async fn new() -> Result<Self> {
@@ -307,6 +332,7 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor {
                 required_limits: adapter.limits(),
                 required_features: settings.required_features(&adapter),
+                experimental_features: experimental_features(),
                 ..Default::default()
             })
             .await

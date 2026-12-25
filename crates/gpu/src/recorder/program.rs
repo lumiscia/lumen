@@ -23,6 +23,12 @@ pub enum LayoutKind {
     Sampler,
     /// A sampler that compares depth, made with a `compare` function.
     ComparisonSampler,
+    /// Up to this many adopted buffers, read as storage.
+    Buffers(std::num::NonZeroU32),
+    /// Up to this many filterable float textures.
+    Textures(std::num::NonZeroU32),
+    /// A scene to trace rays through.
+    RayScene,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -308,12 +314,10 @@ impl Recorder {
             }
         }
         let device = &self.device;
+        let trusted = &self.trusted_ray_queries;
         let compiled = run_parallel(&needed_shaders, |&(shader, label)| {
             let scope = ValidationScope::push(device);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader)),
-            });
+            let module = static_module(device, label, shader, trusted.contains(&shader));
             scope.finish().map(|()| module)
         });
         let new_modules: foldhash::HashMap<&'static str, Result<wgpu::ShaderModule>> =
@@ -979,12 +983,8 @@ impl Recorder {
             Some(module) => module,
             None => {
                 let scope = ValidationScope::push(&self.device);
-                let module = self
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(shader.into()),
-                    });
+                let trusted = self.trusted_ray_queries.contains(&shader);
+                let module = static_module(&self.device, label, shader, trusted);
                 scope.finish()?;
                 module
             }
@@ -1078,12 +1078,8 @@ impl Recorder {
             Some(module) => module,
             None => {
                 let scope = ValidationScope::push(&self.device);
-                let module = self
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(label),
-                        source: wgpu::ShaderSource::Wgsl(shader.into()),
-                    });
+                let trusted = self.trusted_ray_queries.contains(&shader);
+                let module = static_module(&self.device, label, shader, trusted);
                 scope.finish()?;
                 module
             }
@@ -1134,7 +1130,7 @@ impl Recorder {
                 binding: entry.binding,
                 visibility: entry.visibility,
                 ty: match entry.kind {
-                    LayoutKind::Texture => wgpu::BindingType::Texture {
+                    LayoutKind::Texture | LayoutKind::Textures(_) => wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
@@ -1169,7 +1165,10 @@ impl Recorder {
                         has_dynamic_offset: true,
                         min_binding_size: None,
                     },
-                    LayoutKind::Storage => wgpu::BindingType::Buffer {
+                    LayoutKind::RayScene => wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    LayoutKind::Storage | LayoutKind::Buffers(_) => wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
@@ -1186,7 +1185,10 @@ impl Recorder {
                         wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)
                     }
                 },
-                count: None,
+                count: match entry.kind {
+                    LayoutKind::Buffers(count) | LayoutKind::Textures(count) => Some(count),
+                    _ => None,
+                },
             })
             .collect();
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1318,4 +1320,23 @@ fn run_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Ve
 #[cfg(target_arch = "wasm32")]
 fn run_parallel<T, R>(items: &[T], f: impl Fn(&T) -> R) -> Vec<R> {
     items.iter().map(f).collect()
+}
+
+fn static_module(
+    device: &wgpu::Device,
+    label: &str,
+    shader: &'static str,
+    trusted: bool,
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        ray_query_initialization_tracking: !trusted,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    let descriptor = wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader)),
+    };
+    // SAFETY: A shader is trusted through `Recorder::trust_ray_queries`, and otherwise every check
+    // stays.
+    unsafe { device.create_shader_module_trusted(descriptor, checks) }
 }

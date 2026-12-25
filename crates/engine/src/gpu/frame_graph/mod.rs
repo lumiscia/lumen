@@ -356,6 +356,12 @@ impl Programs<'_> {
 
 #[cfg(feature = "3d")]
 impl<'a> Programs<'a> {
+    /// Whether the device can path trace scenes.
+    #[cfg(all(feature = "3d", not(target_arch = "wasm32")))]
+    pub(crate) fn path_traces(&self) -> bool {
+        crate::node::scene::render::path::traces(self.rec)
+    }
+
     /// The graph of the node building its programs.
     pub(crate) fn graph(&self) -> &'a crate::graph::Graph {
         self.graph.expect("a node builds its programs in its graph")
@@ -561,8 +567,12 @@ pub(crate) struct RecordInput<'a> {
 
 impl FrameGraph {
     pub(crate) fn new(renderer: &lumen_gpu::Renderer) -> Self {
+        #[allow(unused_mut)]
+        let mut recorder = Recorder::for_renderer(renderer);
+        #[cfg(all(feature = "3d", not(target_arch = "wasm32")))]
+        crate::node::scene::render::path::trust(&mut recorder);
         Self {
-            recorder: Recorder::for_renderer(renderer),
+            recorder,
             state: RecordState::default(),
             held: HeldCache::default(),
             budgets: super::CacheBudgets::default(),

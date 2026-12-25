@@ -331,6 +331,11 @@ pub const CODE_DOCS: &[CodeDoc] = &[
         meaning: "A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0.",
     },
     CodeDoc {
+        code: "scene.path_tracing_unavailable",
+        found_by: FoundBy::Render,
+        meaning: "A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized.",
+    },
+    CodeDoc {
         code: "scene.model_primitives_skipped",
         found_by: FoundBy::Render,
         meaning: "A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn.",

@@ -95,6 +95,7 @@ impl Renderer {
                 &wgpu::DeviceDescriptor {
                     required_limits: limits,
                     required_features,
+                    experimental_features: crate::renderer::experimental_features(),
                     ..Default::default()
                 },
             )
