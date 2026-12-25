@@ -24,7 +24,7 @@ use crate::{
     args::{SourceArgs, parse_frames},
     load_composition,
     partial::render_to_partial,
-    print_progress, print_warnings,
+    print_progress, print_warnings, write_report,
 };
 
 /// Space between cells and around the edge of the sheet, in pixels.
@@ -89,6 +89,12 @@ pub(crate) struct PreviewArgs {
         value_parser = clap::value_parser!(u32).range(1..=MAX_TEXT_GLYPHS_CEILING as i64)
     )]
     max_text_glyphs: u32,
+
+    /// Write the warnings of a finished preview to this file as JSON
+    ///
+    /// It holds what `lumen check --format json` prints: `{ "ok", "diagnostics" }`.
+    #[arg(long, value_name = "PATH")]
+    report: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +200,7 @@ fn sample_frames(range: Range<u32>, count: u32) -> Vec<u32> {
 
 pub(crate) fn preview(args: &PreviewArgs) -> Result<()> {
     let format = SheetFormat::of(&args.output)?;
-    let composition = load_composition(&args.source, false)?;
+    let composition = load_composition(&args.source, false)?.0;
     let output = RenderOutput {
         format: OutputFormat::PngSequence,
         frames: args.frames.unwrap_or_default(),
@@ -247,6 +253,7 @@ pub(crate) fn preview(args: &PreviewArgs) -> Result<()> {
     )?;
     render_to_partial(&args.output, |partial| write_sheet(&sheet, format, partial))?;
     print_warnings(&report.diagnostics);
+    write_report(args.report.as_deref(), report.diagnostics)?;
     println!(
         "preview complete output={} frames={} grid={}x{} size={}x{}",
         args.output.display(),

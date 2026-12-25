@@ -1,8 +1,13 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { checkArgs, previewArgs, renderArgs } from "./args.js";
 import { resolveBinary } from "./binary.js";
 import type {
   CheckOptions,
   CheckReport,
+  CommandOptions,
   CompositionSource,
   OutputResult,
   PreviewOptions,
@@ -16,6 +21,7 @@ export type {
   CheckReport,
   CommandOptions,
   CompositionSource,
+  Diagnostic,
   FrameRange,
   OutputResult,
   PreviewOptions,
@@ -30,19 +36,35 @@ function succeeded(result: RunResult): void {
   }
 }
 
+/** Runs `lumen` with the arguments `args` gives for a report file, and reads what it wrote. */
+async function write(
+  composition: CompositionSource,
+  options: CommandOptions & { readonly output: string },
+  args: (report: string) => string[],
+): Promise<OutputResult> {
+  const binary = resolveBinary();
+  const directory = await mkdtemp(join(tmpdir(), "lumen-"));
+  try {
+    const file = join(directory, "report.json");
+    const result = await run(binary, args(file), JSON.stringify(composition), options);
+    succeeded(result);
+    const report = parseReport(await readFile(file, "utf8"));
+    if (!report) {
+      throw new Error("lumen wrote something other than a report");
+    }
+    const { diagnostics } = report;
+    return { output: options.output, files: writtenFiles(result.stdout), diagnostics };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 /** Renders `composition` with the `lumen` binary, like `lumen render - -o <output>`. */
 export async function render(
   composition: CompositionSource,
   options: RenderOptions,
 ): Promise<OutputResult> {
-  const result = await run(
-    resolveBinary(),
-    renderArgs(options),
-    JSON.stringify(composition),
-    options,
-  );
-  succeeded(result);
-  return { output: options.output, files: writtenFiles(result.stdout) };
+  return write(composition, options, (report) => renderArgs(options, report));
 }
 
 /** Writes a contact sheet of `composition`, like `lumen preview - -o <output>`. */
@@ -50,14 +72,7 @@ export async function preview(
   composition: CompositionSource,
   options: PreviewOptions,
 ): Promise<OutputResult> {
-  const result = await run(
-    resolveBinary(),
-    previewArgs(options),
-    JSON.stringify(composition),
-    options,
-  );
-  succeeded(result);
-  return { output: options.output, files: writtenFiles(result.stdout) };
+  return write(composition, options, (report) => previewArgs(options, report));
 }
 
 const WRITTEN = "output written to ";

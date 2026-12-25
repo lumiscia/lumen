@@ -200,12 +200,18 @@ fn writes_stills_sequences_and_ranged_videos() {
     ]);
     assert_eq!(names(&out.join("jseq")), ["000.jpg", "001.jpg", "002.jpg"]);
 
+    let report = directory.path().join("report.json");
     run(&[
         "--output",
         out.join("clip.mp4").to_str().unwrap(),
         "--frames",
         "10..22",
+        "--report",
+        report.to_str().unwrap(),
     ]);
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(report["diagnostics"][0]["code"], json!("asset.unused"));
     assert_eq!(video_frames(&out.join("clip.mp4")), 12);
 }
 
