@@ -128,9 +128,18 @@ fn print_warnings(diagnostics: &[Diagnostic]) {
     }
 }
 
+/// Writes what a finished run warned of to `file`, when `--report` gives one.
+fn write_report(file: Option<&Path>, diagnostics: Vec<Diagnostic>) -> Result<()> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    fs::write(file, serde_json::to_vec(&CheckReport::new(diagnostics))?)
+        .with_context(|| format!("failed to write the report {}", file.display()))
+}
+
 fn run(args: &RenderArgs) -> Result<()> {
     let plan = args.plan()?;
-    let composition = load_composition(&args.source, true)?;
+    let (composition, mut warnings) = load_composition(&args.source, true)?;
     let render_plan = args.render_plan(&plan.output, &composition)?;
     let media_store = args.source.media_store()?.explaining_missing_sources();
     let renderer = RendererConfig {
@@ -141,8 +150,8 @@ fn run(args: &RenderArgs) -> Result<()> {
     };
     let cancel = interrupt::Interrupt::install();
 
-    if let Some(choice) = render_plan.encoder {
-        return render_to_partial(&args.output, |partial| {
+    let found = if let Some(choice) = render_plan.encoder {
+        render_to_partial(&args.output, |partial| {
             render_video(
                 &composition,
                 media_store,
@@ -152,20 +161,23 @@ fn run(args: &RenderArgs) -> Result<()> {
                 &plan.output,
                 cancel,
             )
-        });
-    }
-    render_images(
-        &composition,
-        media_store,
-        &renderer,
-        &args.output,
-        &plan,
-        cancel,
-    )
+        })?
+    } else {
+        render_images(
+            &composition,
+            media_store,
+            &renderer,
+            &args.output,
+            &plan,
+            cancel,
+        )?
+    };
+    warnings.extend(found);
+    write_report(args.report.as_deref(), warnings)
 }
 
-/// Load the composition and its metadata. Only render reports document warnings.
-fn load_composition(source: &SourceArgs, warn: bool) -> Result<Composition> {
+/// Loads the composition and, when asked to `warn`, prints and returns its document's warnings.
+fn load_composition(source: &SourceArgs, warn: bool) -> Result<(Composition, Vec<Diagnostic>)> {
     use lumen_engine::json;
 
     let raw = source.read_composition()?;
@@ -173,17 +185,19 @@ fn load_composition(source: &SourceArgs, warn: bool) -> Result<Composition> {
     json::read_document(&raw)
         .and_then(|root| {
             let composition = json::parse_value_with_store(&root, &media_store)?;
-            if warn {
-                print_warnings(&json::check_composition(&composition, &root, None, None));
-            }
-            Ok(composition)
+            let warnings = match warn {
+                true => json::check_composition(&composition, &root, None, None),
+                false => Vec::new(),
+            };
+            print_warnings(&warnings);
+            Ok((composition, warnings))
         })
         .with_context(|| format!("failed to parse composition {}", source.composition_name()))
 }
 
 /// Writes each frame of the render as a file: the output path for a still, and for a sequence the
 /// output's name with the frame's number in the pattern. Each file is written beside its name and
-/// moved into place.
+/// moved into place. Returns the render's warnings.
 fn render_images(
     composition: &Composition,
     media_store: LocalMediaStore,
@@ -191,7 +205,7 @@ fn render_images(
     output: &Path,
     plan: &OutputPlan,
     cancel: CancelToken,
-) -> Result<()> {
+) -> Result<Vec<Diagnostic>> {
     let mut render = ImageRender::open(composition, media_store, renderer, &plan.output, cancel)?;
     let last_frame = render.frames().end - 1;
     if let Some(frames) = &plan.only {
@@ -229,7 +243,7 @@ fn render_images(
     }
     println!("{}", render_summary(&report));
     print_node_timing(&report);
-    Ok(())
+    Ok(report.diagnostics)
 }
 
 fn print_progress(progress: RenderProgress) {
@@ -252,7 +266,7 @@ fn render_video(
     choice: VideoEncoderChoice,
     render_output: &RenderOutput,
     cancel: CancelToken,
-) -> Result<()> {
+) -> Result<Vec<Diagnostic>> {
     let render = VideoRender::open(
         composition,
         media_store,
@@ -271,7 +285,7 @@ fn render_video(
     print_warnings(&report.diagnostics);
     println!("{}", render_summary(&report));
     print_node_timing(&report);
-    Ok(())
+    Ok(report.diagnostics)
 }
 
 /// How many nodes the breakdown by node lists.

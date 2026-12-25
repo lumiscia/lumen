@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stands in for the lumen binary. STUB_RECORD names the file it writes its arguments and stdin to,
-// and STUB_MODE picks what it does after that.
+// and STUB_MODE picks what it does after that. It writes a report with one warning where --report
+// says.
 import { writeFileSync } from "node:fs";
 
 const mode = process.env.STUB_MODE;
@@ -19,7 +20,14 @@ if (mode === "hang") {
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => (stdin += chunk));
   process.stdin.on("end", () => {
-    writeFileSync(record, JSON.stringify({ args: process.argv.slice(2), stdin }));
+    const args = process.argv.slice(2);
+    writeFileSync(record, JSON.stringify({ args, stdin }));
+    const report = args.find((arg) => arg.startsWith("--report="));
+    if (report) {
+      const warning = { severity: "warning", code: "font.fallback", path: "", message: "no font" };
+      const contents = JSON.stringify({ ok: true, diagnostics: [warning] });
+      writeFileSync(report.slice("--report=".length), contents);
+    }
     if (mode === "fail") {
       process.stderr.write("lumen failed: boom\n");
       process.exit(3);

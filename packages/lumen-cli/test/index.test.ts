@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,8 @@ import { LumenCliError, check, preview, render } from "../src/index.js";
 const stub = fileURLToPath(new URL("./stub.mjs", import.meta.url));
 
 vi.mock("../src/binary.js", () => ({ resolveBinary: () => stub }));
+
+const warning = { severity: "warning", code: "font.fallback", path: "", message: "no font" };
 
 const composition = { nodes: [], connections: [] } as unknown as LumenComposition;
 
@@ -29,7 +31,7 @@ function spyOnWrite(stream: NodeJS.WriteStream) {
 
 describe("argument mapping", () => {
   test("render maps every option to its flag and reaches every flag the CLI takes", () => {
-    const args = renderArgs({
+    const options = {
       output: "out.mp4",
       frames: { start: 30, end: 90 },
       frame: 0,
@@ -50,7 +52,8 @@ describe("argument mapping", () => {
       jpegQuality: 90,
       scale: 0.5,
       profileNodes: true,
-    });
+    } as const;
+    const args = renderArgs(options, "report.json");
     expect(args).toEqual([
       "render",
       "-",
@@ -73,6 +76,7 @@ describe("argument mapping", () => {
       "--jpeg-quality=90",
       "--alpha=false",
       "--scale=0.5",
+      "--report=report.json",
       "--profile-nodes",
     ]);
     const reached = args.slice(2).map((arg) => arg.replace(/^--/, "").split("=")[0]);
@@ -169,11 +173,11 @@ describe("running the binary", () => {
   test("render pipes the composition to stdin and closes it", async () => {
     vi.stubEnv("STUB_MODE", "ok");
     const result = await render({ toJSON: () => composition }, { output: "out.png", quiet: true });
-    expect(result).toEqual({ output: "out.png", files: [] });
-    expect(recorded()).toEqual({
-      args: ["render", "-", "--output=out.png"],
-      stdin: JSON.stringify(composition),
-    });
+    expect(result).toEqual({ output: "out.png", files: [], diagnostics: [warning] });
+    const { args, stdin } = recorded() as { args: string[]; stdin: string };
+    expect(args).toEqual(["render", "-", "--output=out.png", expect.stringMatching(/^--report=/)]);
+    expect(stdin).toBe(JSON.stringify(composition));
+    expect(existsSync(args[3]!.slice("--report=".length))).toBe(false);
   });
 
   test("render resolves with each file the binary wrote, and passes stdout through unless quiet", async () => {
@@ -192,6 +196,7 @@ describe("running the binary", () => {
     expect(await render(composition, { output: "f/a_%d.png" })).toEqual({
       output: "f/a_%d.png",
       files: ["f/a_0028.png", "f/a_0029.png"],
+      diagnostics: [warning],
     });
     expect(written.mock.calls.map(([chunk]) => chunk).join("")).toBe(stdout);
 
@@ -228,7 +233,13 @@ describe("running the binary", () => {
     vi.stubEnv("STUB_MODE", "ok");
     await preview(composition, { output: "sheet.png", count: 4, quiet: true });
     expect(recorded()).toMatchObject({
-      args: ["preview", "-", "--output=sheet.png", "--count=4"],
+      args: [
+        "preview",
+        "-",
+        "--output=sheet.png",
+        "--count=4",
+        expect.stringMatching(/^--report=/),
+      ],
       stdin: JSON.stringify(composition),
     });
   });
