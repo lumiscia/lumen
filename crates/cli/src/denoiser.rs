@@ -2,13 +2,18 @@
 
 use std::{
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use lumen_engine::render::{DenoiserSource, GpuSettings};
 use sha2::{Digest, Sha256};
+
+use crate::interrupt::Interrupt;
 
 const VERSION: &str = "2.5.1";
 /// `0` or `false` leaves the library to be installed by hand.
@@ -66,7 +71,7 @@ fn install() -> Result<PathBuf> {
     let url = format!(
         "https://github.com/RenderKit/oidn/releases/download/v{VERSION}/oidn-{VERSION}.{platform}.tar.gz"
     );
-    let archive = download(&url).with_context(|| format!("couldn't download {url}"))?;
+    let archive = download(&url, megabytes).with_context(|| format!("couldn't download {url}"))?;
     unpack(&archive, digest, &folder)
         .with_context(|| format!("couldn't install it in {}", folder.display()))?;
     Ok(libraries)
@@ -82,14 +87,41 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(caches.join("lumen"))
 }
 
-fn download(url: &str) -> Result<Vec<u8>> {
+/// What is at `url`, unless the render is interrupted first.
+fn download(url: &str, megabytes: u32) -> Result<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    let url = url.to_owned();
+    // Connecting and reading can block for long, so another thread does both.
+    thread::spawn(move || sender.send(fetch(&url, megabytes)));
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(archive) => return archive,
+            Err(RecvTimeoutError::Timeout) if Interrupt::received() == 0 => {}
+            Err(RecvTimeoutError::Timeout) => bail!("the render was interrupted"),
+            Err(RecvTimeoutError::Disconnected) => bail!("the download stopped"),
+        }
+    }
+}
+
+/// What is at `url`, saying how far it is at each tenth of the expected `megabytes`.
+fn fetch(url: &str, megabytes: u32) -> Result<Vec<u8>> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(600))
         .user_agent("lumen-cli")
         .build()?;
-    let response = client.get(url).send()?.error_for_status()?;
-    Ok(response.bytes()?.into())
+    let mut response = client.get(url).send()?.error_for_status()?;
+    let tenth = u64::from(megabytes) * 100_000;
+    let mut archive = Vec::new();
+    for tenths in 1.. {
+        if response.by_ref().take(tenth).read_to_end(&mut archive)? == 0 {
+            break;
+        }
+        if tenths < 10 {
+            eprintln!("downloaded {}%", tenths * 10);
+        }
+    }
+    Ok(archive)
 }
 
 /// Puts the libraries of `archive` in the `lib` of `folder`, all of them or none.
