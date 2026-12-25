@@ -10060,6 +10060,14 @@
                     "x-lumen-kind": "int",
                     "x-lumen-readType": "number"
                   },
+                  "path_denoise": {
+                    "default": true,
+                    "description": "Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is\ninstalled. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.",
+                    "title": "Path Denoise",
+                    "type": "boolean",
+                    "x-lumen-kind": "bool",
+                    "x-lumen-readType": "boolean"
+                  },
                   "path_samples": {
                     "anyOf": [
                       {

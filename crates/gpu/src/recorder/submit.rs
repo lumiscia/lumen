@@ -193,6 +193,21 @@ impl Recorder {
                     let recorded = std::mem::replace(&mut encoder, next);
                     self.queue.submit([recorded.finish()]);
                 }
+                RecordedPass::Host(work) => {
+                    compute = None;
+                    open = None;
+                    let next = self.device.create_command_encoder(&ENCODER);
+                    let recorded = std::mem::replace(&mut encoder, next);
+                    let index = self.queue.submit([recorded.finish()]);
+                    self.device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: Some(index),
+                            timeout: None,
+                        })
+                        .map_err(|error| FrameError::Device(error.to_string()))?;
+                    self.host_work[*work as usize](&self.device, &self.queue)
+                        .map_err(FrameError::Device)?;
+                }
                 RecordedPass::Clear { texture } => {
                     compute = None;
                     open = None;

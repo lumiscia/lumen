@@ -3912,6 +3912,11 @@ export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
      */
     readonly path_bounces?: ExpressionValue<number>;
     /**
+     * Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is
+     * installed. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.
+     */
+    readonly path_denoise?: boolean;
+    /**
      * Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
      * grows with it. Halving the noise takes four times as many.
      */

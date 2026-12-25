@@ -5,6 +5,8 @@
 //! generic passes over the textures, buffers and shader programs this crate
 //! allocates and caches.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod denoise;
 mod geometry;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
@@ -19,6 +21,8 @@ mod vulkan_export;
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
 mod vulkan_video;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use denoise::*;
 pub use geometry::*;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub use metal::*;

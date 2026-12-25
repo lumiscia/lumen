@@ -66,13 +66,14 @@ This time excludes subsequent frame requests.
 
 `Ctrl-C` (SIGINT) or SIGTERM (on Windows, `Ctrl-C` or `Ctrl-Break`) stops a render before its next frame, removes the temporary file it was writing, and ends `lumen` by that signal. A second one ends it at once, which can leave the temporary file behind.
 
-These variables pick the GPU `render` and `preview` draw on:
+These variables pick the GPU `render` and `preview` draw on, and what denoises on it:
 
 | Environment                        | Meaning                                                                                                                                       |
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WGPU_BACKEND`                     | The GPU APIs to look for an adapter on, as a comma-separated list of `vulkan`, `metal`, `dx12` and `gl`. Defaults to every API the build has. |
 | `WGPU_POWER_PREF`                  | `high` (the default) prefers a discrete GPU, `low` an integrated one, and `none` takes the first adapter found.                               |
 | `LUMEN_GPU_FORCE_FALLBACK_ADAPTER` | `1`, `true`, `yes` or `on` uses only a software adapter, such as lavapipe on Linux. Off when unset.                                           |
+| `LUMEN_OIDN_DIR`                   | The folder holding Open Image Denoise, for [path traced renders](../../docs/3d.md#denoising).                                                 |
 
 These flags are for a video output, and any of them but `--quality-config` with an image output is an error. `--quality`, `--codec`, `--bit-depth` and `--alpha` win over the quality config's defaults. A composition holds no encoding settings; without `--codec`, a `.mov` or `.webm` takes the codec its container holds.
 

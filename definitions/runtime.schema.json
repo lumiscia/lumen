@@ -328,6 +328,12 @@
           "severity": "warning"
         },
         {
+          "code": "scene.denoiser_unavailable",
+          "foundBy": "render",
+          "meaning": "A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays.",
+          "severity": "warning"
+        },
+        {
           "code": "scene.model_primitives_skipped",
           "foundBy": "render",
           "meaning": "A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn.",

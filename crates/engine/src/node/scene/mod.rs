@@ -1106,6 +1106,10 @@ pub struct Render3dParams {
     /// without reflections.
     #[meta(min = 0, max = 16, enforced_min, step = 1)]
     pub path_bounces: i64,
+    /// Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is
+    /// installed. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.
+    #[meta(constant)]
+    pub path_denoise: bool,
     /// Exposure adjustment in stops before tone mapping.
     #[meta(step = 0.1)]
     pub exposure: f64,
@@ -1159,6 +1163,7 @@ impl Default for Render3dParams {
             path_tracing: false,
             path_samples: 64,
             path_bounces: 4,
+            path_denoise: true,
             exposure: 0.0,
             tone_mapping: ToneMapping::None,
             environment: 1.0,
