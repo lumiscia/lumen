@@ -1596,7 +1596,8 @@ struct Drawn {
     color: vec4<f32>,
     // The exposed light times how much of the surface shows it, which is its alpha.
     light: vec4<f32>,
-    // Unlit rasters and fog, which keep their colours whatever the exposure and tone mapping.
+    // Unlit rasters and fog, which keep their colours whatever the exposure and tone mapping, and
+    // the unlit colours that skip the neutral one.
     shown: vec3<f32>,
 }
 
@@ -1666,14 +1667,16 @@ fn shade(in: VsOut, front: bool, sheen: bool) -> Drawn {
 // raster shows, `raster` where `shows` of it does, which keeps its colours as in 2D whatever the
 // exposure and tone mapping, both times `kept`.
 fn unlit_drawn(unlit: vec3<f32>, raster: vec3<f32>, shows: f32, kept: f32, world: vec3<f32>, alpha: f32) -> Drawn {
-    var color = mix(display(unlit), raster, shows);
-    color *= kept;
+    let bright = exposed(unlit);
+    let flat = flat_share(bright, environment.tone_mapping);
+    let own = min(bright, vec3<f32>(1.0));
+    let color = mix(mix(display(unlit), own, flat), raster, shows) * kept;
     let clear = fog_transmittance(world);
-    let lit = (1.0 - shows) * kept * clear * alpha;
+    let lit = (1.0 - shows) * (1.0 - flat) * kept * clear * alpha;
     return Drawn(
         vec4<f32>(fogged(color, world) * alpha, alpha),
-        vec4<f32>(exposed(unlit) * lit, lit),
-        (raster * shows * kept * clear + globals.fog_color * (1.0 - clear)) * alpha,
+        vec4<f32>(bright * lit, lit),
+        (mix(own * flat, raster, shows) * kept * clear + globals.fog_color * (1.0 - clear)) * alpha,
     );
 }
 

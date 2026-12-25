@@ -856,7 +856,7 @@ fn extreme_parameters_store_finite_light() {
 #[test]
 fn emissive_light_past_a_half_float_stays_finite() {
     check(
-        ["none", "aces", "agx"]
+        ["none", "aces", "agx", "neutral"]
             .into_iter()
             .map(|tone_mapping| {
                 Case::new(

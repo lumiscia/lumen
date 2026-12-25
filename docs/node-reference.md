@@ -1421,7 +1421,7 @@ Params:
 - **`path_samples`** (integer, 1 to 4096; default `64`) Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that grows with it. Halving the noise takes four times as many.
 - **`path_tracing`** (boolean; default `false`; literal only) Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other, light bounces between them, and rect lights cast shadows that soften with distance. It draws the same materials, lights, environment and lens, and antialiases and blurs with `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU or a scene with surface shaders, projected textures or GPU particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable` warning. The browser preview always draws it that way, without one.
 - **`supersample`** (integer, 1 to 4; default `2`) Renders this many times wider and taller, then averages down, to antialias edges. Shading costs about its square, soft shadows far less: the samples of a pixel share its shadow filter.
-- **`tone_mapping`** (`"none"` | `"aces"` | `"agx"`; default `"none"`; literal only) How light brighter than white is brought into range.
+- **`tone_mapping`** (`"none"` | `"aces"` | `"agx"` | `"neutral"`; default `"neutral"`; literal only) How light brighter than white is brought into range.
 - **`width`** (integer, 0 to 4294967295; default `0`; literal only) Output width in pixels. Use 0 to match the composition width.
 
 ## `shape_3d`

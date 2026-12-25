@@ -41,7 +41,7 @@ const BRIGHT_SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 const MAX_DOF_SAMPLES: u32 = 64;
 /// `TONE_LIGHT` in `tone.wgsl`: the tone mapping views through a lens are drawn with, which keeps
 /// their exposed light for the resolve to tone map.
-const TONE_LIGHT: u32 = 3;
+const TONE_LIGHT: u32 = 4;
 
 const VERTEX_FRAGMENT: wgpu::ShaderStages =
     wgpu::ShaderStages::VERTEX.union(wgpu::ShaderStages::FRAGMENT);
@@ -856,8 +856,8 @@ fn lit_row(names: usize, split: bool) -> (usize, u32) {
 }
 
 /// Whether `scene` drawn with `params` shows colour that skips tone mapping, which a view through
-/// a lens draws apart from its light: fog, rasters shown unlit, unlit surfaces that shadows darken,
-/// and shadow catchers.
+/// a lens draws apart from its light: fog, rasters shown unlit, unlit surfaces that shadows darken
+/// or that the neutral tone mapping leaves as they are, and shadow catchers.
 fn shows_displayed_color(
     scene: &lumen_3d::Scene<GpuMesh, TexRef>,
     params: &super::Render3dParams,
@@ -868,6 +868,7 @@ fn shows_displayed_color(
             surface.shadow_catcher
                 || surface.unlit
                     && (surface.texture.is_some()
+                        || params.tone_mapping == super::ToneMapping::Neutral
                         || surface.unlit_shadows > 0.0 && surface.receive_shadows)
         })
 }

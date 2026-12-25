@@ -3,7 +3,7 @@
 
 // `Globals.tone_mapping` while views through a lens are drawn: `display` keeps the exposed light,
 // unclamped, for the resolve to tone map.
-const TONE_LIGHT: u32 = 3u;
+const TONE_LIGHT: u32 = 4u;
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
@@ -42,13 +42,37 @@ fn agx(color: vec3<f32>) -> vec3<f32> {
     return pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
-// Exposed light brought into the 0..1 range shown by `tone_mapping`: 0 none, 1 ACES, 2 AgX.
+// The highlights of Khronos' PBR Neutral: light up to 0.8 stays as it is, and brighter light nears 1
+// without clipping, losing its colour as it goes.
+fn neutral(color: vec3<f32>) -> vec3<f32> {
+    let start = 0.8;
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak <= start) {
+        return color;
+    }
+    let room = 1.0 - start;
+    let shown = 1.0 - room * room / (peak + room - start);
+    let faded = 1.0 - 1.0 / (0.15 * (peak - shown) + 1.0);
+    return mix(color * (shown / peak), vec3<f32>(shown), faded);
+}
+
+// How much of an unlit surface's colour `exposed` skips the neutral tone mapping, so that a flat
+// colour stays the one given: all of it up to white, and none of it from twice as bright.
+fn flat_share(exposed: vec3<f32>, tone_mapping: u32) -> f32 {
+    let peak = max(exposed.r, max(exposed.g, exposed.b));
+    return select(0.0, 1.0 - smoothstep(1.0, 2.0, peak), tone_mapping == 3u);
+}
+
+// Exposed light brought into the 0..1 range shown by `tone_mapping`: 0 none, 1 ACES, 2 AgX,
+// 3 neutral.
 fn tone_map(exposed: vec3<f32>, tone_mapping: u32) -> vec3<f32> {
     var shown = exposed;
     if (tone_mapping == 1u) {
         shown = aces(exposed);
     } else if (tone_mapping == 2u) {
         shown = agx(exposed);
+    } else if (tone_mapping == 3u) {
+        shown = neutral(exposed);
     }
     return clamp(shown, vec3<f32>(0.0), vec3<f32>(1.0));
 }

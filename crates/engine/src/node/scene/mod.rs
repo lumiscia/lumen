@@ -954,12 +954,14 @@ impl Merge3d {
 #[delegate(kind = "enum")]
 pub enum ToneMapping {
     /// Clips light above 1.
-    #[default]
     None = 0,
     /// The ACES filmic curve.
     Aces = 1,
     /// AgX, which desaturates bright light more naturally than ACES.
     Agx = 2,
+    /// Keeps light up to 0.8 as it is, and rolls brighter light off towards white.
+    #[default]
+    Neutral = 3,
 }
 
 /// What `render_3d` draws into a raster, each also an output of it of the same name. Depth,
@@ -1165,7 +1167,7 @@ impl Default for Render3dParams {
             path_bounces: 4,
             path_denoise: true,
             exposure: 0.0,
-            tone_mapping: ToneMapping::None,
+            tone_mapping: ToneMapping::Neutral,
             environment: 1.0,
             environment_map: String::new(),
             environment_rotation: 0.0,

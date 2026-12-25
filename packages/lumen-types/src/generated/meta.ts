@@ -1934,7 +1934,7 @@ export type Timeline = {
   readonly duration_frames: ExpressionValue<number>;
   readonly fps?: number;
 };
-export type ToneMapping = "none" | "aces" | "agx";
+export type ToneMapping = "none" | "aces" | "agx" | "neutral";
 export type TransformSampling = RasterSampling;
 export type ZoomBlurEdge = EdgeMode;
 
