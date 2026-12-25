@@ -3,7 +3,7 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::{Context, Result};
 use clap::Parser;
 use lumen_engine::render::{
-    CancelToken, CheckReport, GpuSettings, ImageRender, LocalMediaStore, NodeTiming, RenderOutput,
+    CancelToken, CheckReport, ImageRender, LocalMediaStore, NodeTiming, RenderOutput,
     RenderProgress, RenderReport, RendererConfig, VideoRender,
 };
 use lumen_engine::{
@@ -15,6 +15,7 @@ use lumen_ffmpeg::VideoEncoderChoice;
 use tracing_subscriber::EnvFilter;
 
 mod args;
+mod denoiser;
 mod interrupt;
 mod output_plan;
 mod partial;
@@ -143,7 +144,7 @@ fn run(args: &RenderArgs) -> Result<()> {
     let render_plan = args.render_plan(&plan.output, &composition)?;
     let media_store = args.source.media_store()?.explaining_missing_sources();
     let renderer = RendererConfig {
-        gpu: GpuSettings::from_env(),
+        gpu: denoiser::gpu_settings(),
         render_scale: args.scale,
         max_text_glyphs: args.max_text_glyphs as usize,
         profile_nodes: args.profile_nodes,

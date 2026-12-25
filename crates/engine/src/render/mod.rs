@@ -41,7 +41,7 @@ pub use gpu::{
 };
 pub use image_render::{EncodedImage, ImageRender};
 pub use job::RendererConfig;
-pub use lumen_gpu::GpuSettings;
+pub use lumen_gpu::{DenoiserSource, GpuSettings};
 pub use media::{HARDWARE_DECODE_ENV, LocalMediaStore, is_enabled_flag};
 pub use output::{
     DEFAULT_JPEG_QUALITY, FrameRange, MAX_ARCHIVE_FRAMES, OutputFormat, RenderOutput,

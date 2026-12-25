@@ -15,8 +15,7 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     adapter_info: Option<wgpu::AdapterInfo>,
-    /// As in [`GpuSettings::denoiser_dir`].
-    pub denoiser_dir: Option<std::path::PathBuf>,
+    pub denoiser: DenoiserSource,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
 }
@@ -70,6 +69,20 @@ impl SubmittedExternalTexture {
     }
 }
 
+/// Where Open Image Denoise, which denoises path traced frames, is loaded from when the first of
+/// them is drawn.
+#[derive(Debug, Clone, Default)]
+pub enum DenoiserSource {
+    /// The `lib` folder next to the one the executable is in, and then where the system keeps
+    /// libraries.
+    #[default]
+    Installed,
+    Folder(std::path::PathBuf),
+    /// As [`Self::Installed`], and when it is in neither place, the folder this installs it in, or
+    /// why it couldn't.
+    InstalledOr(fn() -> Result<std::path::PathBuf, String>),
+}
+
 /// How a [`Renderer`] picks its wgpu instance and adapter.
 ///
 /// [`GpuSettings::default`] reads no environment variables, so a library embedding Lumen chooses
@@ -81,9 +94,7 @@ pub struct GpuSettings {
     pub backend_options: wgpu::BackendOptions,
     pub power_preference: wgpu::PowerPreference,
     pub force_fallback_adapter: bool,
-    /// The folder holding Open Image Denoise, which is otherwise looked for beside the executable
-    /// and then where the system keeps libraries.
-    pub denoiser_dir: Option<std::path::PathBuf>,
+    pub denoiser: DenoiserSource,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub pipeline_cache: crate::PipelineCacheMode,
 }
@@ -100,7 +111,7 @@ impl Default for GpuSettings {
             backend_options: wgpu::BackendOptions::default(),
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
-            denoiser_dir: None,
+            denoiser: DenoiserSource::Installed,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: crate::PipelineCacheMode::Disabled,
         }
@@ -135,7 +146,10 @@ impl GpuSettings {
             power_preference: wgpu::PowerPreference::from_env()
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
             force_fallback_adapter: env_flag("LUMEN_GPU_FORCE_FALLBACK_ADAPTER"),
-            denoiser_dir: std::env::var_os("LUMEN_OIDN_DIR").map(Into::into),
+            denoiser: match std::env::var_os("LUMEN_OIDN_DIR") {
+                Some(folder) => DenoiserSource::Folder(folder.into()),
+                None => DenoiserSource::Installed,
+            },
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: crate::PipelineCacheMode::from_env(),
         }
@@ -146,7 +160,7 @@ impl GpuSettings {
         create: impl AsyncFn(&Self) -> Result<(Renderer, T)>,
     ) -> Result<(Renderer, T)> {
         let mut opened = create(self).await?;
-        opened.0.denoiser_dir.clone_from(&self.denoiser_dir);
+        opened.0.denoiser.clone_from(&self.denoiser);
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         if self.pipeline_cache.is_enabled() {
             let (mut renderer, extra) = opened;
@@ -360,7 +374,7 @@ impl Renderer {
             device,
             queue,
             adapter_info,
-            denoiser_dir: None,
+            denoiser: DenoiserSource::Installed,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
         }

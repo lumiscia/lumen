@@ -338,7 +338,7 @@ pub struct RecorderStats {
 pub type HostWork = Box<dyn Fn(&wgpu::Device, &wgpu::Queue) -> Result<(), String> + Send + Sync>;
 
 pub struct Recorder {
-    denoiser_dir: Option<std::path::PathBuf>,
+    denoiser: crate::DenoiserSource,
     host_work: Vec<HostWork>,
     rays: rays::Structures,
     trusted_ray_queries: Vec<&'static str>,
@@ -389,7 +389,7 @@ impl Recorder {
     /// Records on the renderer's device with its cache of built-in pipelines.
     pub fn for_renderer(renderer: &crate::Renderer) -> Self {
         let mut recorder = Self::new(renderer.device.clone(), renderer.queue.clone());
-        recorder.denoiser_dir.clone_from(&renderer.denoiser_dir);
+        recorder.denoiser.clone_from(&renderer.denoiser);
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         let recorder = Self {
             pipeline_cache: renderer.pipeline_cache.clone(),
@@ -428,7 +428,7 @@ impl Recorder {
             queue,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
-            denoiser_dir: None,
+            denoiser: Default::default(),
             host_work: Vec::new(),
             rays: Default::default(),
             trusted_ray_queries: Vec::new(),
@@ -477,9 +477,8 @@ impl Recorder {
         &self.device
     }
 
-    /// Where the renderer's settings say Open Image Denoise is.
-    pub fn denoiser_dir(&self) -> Option<&std::path::Path> {
-        self.denoiser_dir.as_deref()
+    pub fn denoiser(&self) -> &crate::DenoiserSource {
+        &self.denoiser
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
