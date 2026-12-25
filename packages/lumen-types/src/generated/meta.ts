@@ -3926,7 +3926,7 @@ export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
      * other, light bounces between them, and rect lights cast shadows that soften with distance.
      * It draws the same materials, lights, environment and lens, and antialiases and blurs with
      * `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
-     * or a scene with skinned or morphed models, surface shaders, projected textures or GPU
+     * or a scene with surface shaders, projected textures or GPU
      * particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable`
      * warning. The browser preview always draws it that way, without one.
      */

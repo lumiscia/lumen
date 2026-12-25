@@ -25,7 +25,6 @@ impl Recorder {
         let scope = ValidationScope::push(&self.device);
         self.resolve_bind_groups()?;
         let mut encoder = self.device.create_command_encoder(&ENCODER);
-        self.build_ray_scenes(&mut encoder);
         let mut compute: Option<wgpu::ComputePass<'static>> = None;
         let mut open: Option<OpenRender> = None;
         let mut offsets = Vec::with_capacity(4);
@@ -186,6 +185,11 @@ impl Recorder {
                         size.as_extent(),
                     );
                 }
+                RecordedPass::RayScene(scene) => {
+                    compute = None;
+                    open = None;
+                    self.build_ray_scene(&mut encoder, *scene);
+                }
                 RecordedPass::Submit => {
                     compute = None;
                     open = None;
@@ -234,6 +238,7 @@ impl Recorder {
         drop(open);
         let submission = self.queue.submit([encoder.finish()]);
         self.stats.passes += self.passes.len() as u64;
+        self.rays.submitted = true;
         scope.finish()?;
         Ok(submission)
     }
@@ -350,7 +355,7 @@ impl Recorder {
                     Res::Buffers(_) => {
                         wgpu::BindingResource::BufferArray(buffers.next().expect("list"))
                     }
-                    Res::RayScene(scene) => self.rays.scenes[scene as usize].as_binding(),
+                    Res::RayScene(scene) => self.rays.scenes[scene as usize].structure.as_binding(),
                     Res::Buffer(buffer) => self.buffers[buffer.0 as usize]
                         .as_ref()
                         .expect("adopted buffer")

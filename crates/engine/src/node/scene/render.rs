@@ -28,6 +28,8 @@ use std::borrow::Cow;
 pub(crate) mod path;
 
 pub(crate) const SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl");
+#[cfg(not(target_arch = "wasm32"))]
+const POSE_SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl", "pose.wgsl");
 const RESOLVE_SHADER: &str = wgsl!(color, "tone.wgsl", "resolve.wgsl");
 const DEPTH_SHADER: &str = wgsl!("depth.wgsl");
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -2852,20 +2854,7 @@ impl Tables {
             map_uvs.push(GpuMapUv::zeroed());
         }
         let map_uvs = cx.rec.storage_parts(&[bytemuck::cast_slice(&map_uvs)]);
-        let mut weights = scene.weights.clone();
-        if weights.is_empty() {
-            weights.push(0.0);
-        }
-        let weights = cx.rec.storage_parts(&[bytemuck::cast_slice(&weights)]);
-        let mut joints: Vec<[[f32; 4]; 4]> = scene
-            .joints
-            .iter()
-            .map(|joint| joint.to_cols_array_2d())
-            .collect();
-        if joints.is_empty() {
-            joints.push([[0.0; 4]; 4]);
-        }
-        let joints = cx.rec.storage_parts(&[bytemuck::cast_slice(&joints)]);
+        let (weights, joints) = pose_tables(cx, scene);
         let mut lists: Vec<Option<Res>> = vec![None; collected.lists.len()];
         let runs = draws
             .runs
@@ -2907,6 +2896,27 @@ impl Tables {
             runs,
         })
     }
+}
+
+/// The morph target weights and joint matrices that pose `scene`'s objects.
+fn pose_tables(cx: &mut FrameCx<'_>, scene: &lumen_3d::Scene<GpuMesh, TexRef>) -> (Res, Res) {
+    let mut weights = scene.weights.clone();
+    if weights.is_empty() {
+        weights.push(0.0);
+    }
+    let weights = cx.rec.storage_parts(&[bytemuck::cast_slice(&weights)]);
+    let mut joints: Vec<[[f32; 4]; 4]> = scene
+        .joints
+        .iter()
+        .map(|joint| joint.to_cols_array_2d())
+        .collect();
+    if joints.is_empty() {
+        joints.push([[0.0; 4]; 4]);
+    }
+    (
+        weights,
+        cx.rec.storage_parts(&[bytemuck::cast_slice(&joints)]),
+    )
 }
 
 /// The instance buffer of `list`: kept on the GPU while frames draw the same placements, else

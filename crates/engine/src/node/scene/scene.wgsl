@@ -394,6 +394,38 @@ fn data_vec3(at: u32) -> vec3<f32> {
     return vec3<f32>(bitcast<f32>(vertex_data[at]), bitcast<f32>(vertex_data[at + 1u]), bitcast<f32>(vertex_data[at + 2u]));
 }
 
+struct Shape {
+    position: vec4<f32>,
+    // Up to its length.
+    normal: vec3<f32>,
+}
+
+// Vertex `vertex_index` of `o`, which rests at `position`, moved by the object's morph targets and
+// then its skin.
+fn shaped(o: Object, vertex_index: u32, position: vec4<f32>, normal: vec3<f32>) -> Shape {
+    var moved = Shape(position, normal);
+    if (o.morph_targets > 0u) {
+        let first = o.first_delta + (vertex_index - o.morph_vertex) * o.morph_targets * MORPH_DELTA_WORDS;
+        for (var i = 0u; i < o.morph_targets; i += 1u) {
+            let weight = weights[o.first_weight + i];
+            if (weight != 0.0) {
+                let at = first + i * MORPH_DELTA_WORDS;
+                moved.position += vec4<f32>(data_vec3(at) * weight, 0.0);
+                moved.normal += data_vec3(at + 3u) * weight;
+            }
+        }
+        // A direction again, or the unmorphed one where the targets cancel it out.
+        let largest = max(max(abs(moved.normal.x), abs(moved.normal.y)), abs(moved.normal.z));
+        moved.normal = select(normal, unit(moved.normal), largest > 1e-6);
+    }
+    if ((o.flags & FLAG_SKINNED) != 0u) {
+        let skin = skinning(vertex_index, o.first_joint);
+        moved.position = skin * moved.position;
+        moved.normal = normal_turn(skin) * moved.normal;
+    }
+    return moved;
+}
+
 // Vertex `index` of the run, of its copy `copy` if it draws copies.
 fn posed(index: u32, copy: u32) -> Posed {
     let slot = index + run.base;
@@ -402,33 +434,15 @@ fn posed(index: u32, copy: u32) -> Posed {
     let vertex_index = indices[o.first_index + slot - o.first_vertex];
     let vertex = vertices[vertex_index];
     var position = vec4<f32>(vertex.position[0], vertex.position[1], vertex.position[2], 1.0);
-    var normal = vec3<f32>(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
+    let normal = vec3<f32>(vertex.normal[0], vertex.normal[1], vertex.normal[2]);
     var uv = vec2<f32>(vertex.uv[0], vertex.uv[1]);
     if (has(o.flags, FLAG_PART)) {
         // The quad's corners, moved to the part's along with their texture coordinates.
         uv = mix(o.part.xy, o.part.zw, uv);
         position = vec4<f32>(uv.x - 0.5, 0.5 - uv.y, position.z, 1.0);
     }
-    if (o.morph_targets > 0u) {
-        let unmorphed = normal;
-        let first = o.first_delta + (vertex_index - o.morph_vertex) * o.morph_targets * MORPH_DELTA_WORDS;
-        for (var i = 0u; i < o.morph_targets; i += 1u) {
-            let weight = weights[o.first_weight + i];
-            if (weight != 0.0) {
-                let at = first + i * MORPH_DELTA_WORDS;
-                position += vec4<f32>(data_vec3(at) * weight, 0.0);
-                normal += data_vec3(at + 3u) * weight;
-            }
-        }
-        // A direction again, or the unmorphed one where the targets cancel it out.
-        let largest = max(max(abs(normal.x), abs(normal.y)), abs(normal.z));
-        normal = select(unmorphed, unit(normal), largest > 1e-6);
-    }
-    if ((o.flags & FLAG_SKINNED) != 0u) {
-        let skin = skinning(vertex_index, o.first_joint);
-        position = skin * position;
-        normal = normal_turn(skin) * normal;
-    }
+    let shape = shaped(o, vertex_index, position, normal);
+    position = shape.position;
     var model = o.model;
     var turn = o.normal;
     var tint = vec3<f32>(1.0);
@@ -451,7 +465,7 @@ fn posed(index: u32, copy: u32) -> Posed {
     out.world = model * position;
     out.local = position.xyz;
     // Unit length at each vertex, so that its length doesn't weigh how it is interpolated.
-    out.normal = unit(turn * normal);
+    out.normal = unit(turn * shape.normal);
     out.uv = uv;
     out.uv1 = out.uv;
     out.color = vec4<f32>(1.0);

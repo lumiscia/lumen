@@ -78,6 +78,24 @@ pub(super) const SHOW: ComputeProgram = ComputeProgram {
     ],
 };
 
+const POSE: ComputeProgram = ComputeProgram {
+    label: "scene-3d-path-pose",
+    shader: POSE_SHADER,
+    entry: "cs_pose",
+    layout: &[
+        LayoutEntry::compute(1, LayoutKind::Storage),
+        LayoutEntry::compute(2, LayoutKind::Storage),
+        LayoutEntry::compute(3, LayoutKind::Storage),
+        LayoutEntry::compute(5, LayoutKind::Uniform),
+        LayoutEntry::compute(8, LayoutKind::Storage),
+        LayoutEntry::compute(9, LayoutKind::Storage),
+        LayoutEntry::compute(28, LayoutKind::Storage),
+        LayoutEntry::compute(48, LayoutKind::StorageReadWrite),
+    ],
+};
+/// Workgroups of 64 vertices in a row of them, as in `pose.wgsl`.
+const POSE_ROW: u32 = 1024;
+
 /// Where `Pixel` in `path.wgsl` keeps what the denoiser reads.
 const PIXELS: NoisyPixels = NoisyPixels {
     stride: 48,
@@ -87,14 +105,22 @@ const PIXELS: NoisyPixels = NoisyPixels {
     normal: 42,
 };
 
-/// Frames a size of traced frame is kept for after its last.
+/// Frames a buffer is kept for after the last that used it.
 const KEPT_FRAMES: u64 = 60;
 
-/// The denoiser, once it has been asked for, and the buffers frames are traced into.
+/// The denoiser, once it has been asked for, the buffers frames are traced into, and those holding
+/// the vertices of the models they pose.
 #[derive(Default)]
 pub(crate) struct TracedFrames {
     denoiser: Option<Result<Arc<Denoiser>, String>>,
     frames: Vec<TracedFrame>,
+    posed: Vec<PosedVertices>,
+}
+
+struct PosedVertices {
+    buffer: BufRef,
+    size: u64,
+    used: u64,
 }
 
 struct TracedFrame {
@@ -110,6 +136,47 @@ impl TracedFrames {
         for frame in self.frames.drain(..) {
             rec.forget_buffer(frame.buffer);
         }
+        for posed in self.posed.drain(..) {
+            rec.forget_buffer(posed.buffer);
+        }
+    }
+
+    /// Lets go of what frames have stopped using.
+    fn retire(&mut self, rec: &mut Recorder, tick: u64) {
+        let mut keep = |used: u64, buffer: BufRef| {
+            let keep = used + KEPT_FRAMES > tick;
+            if !keep {
+                rec.forget_buffer(buffer);
+            }
+            keep
+        };
+        self.frames.retain(|frame| keep(frame.used, frame.buffer));
+        self.posed.retain(|posed| keep(posed.used, posed.buffer));
+    }
+
+    /// A buffer for posed vertices of `size` bytes, none of `taken`.
+    fn posed(&mut self, rec: &mut Recorder, tick: u64, size: u64, taken: &[BufRef]) -> BufRef {
+        let kept = self
+            .posed
+            .iter_mut()
+            .find(|posed| posed.size == size && !taken.contains(&posed.buffer));
+        if let Some(posed) = kept {
+            posed.used = tick;
+            return posed.buffer;
+        }
+        let buffer = rec.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lumen posed vertices"),
+            size,
+            usage: rec.mesh_usage(),
+            mapped_at_creation: false,
+        });
+        let buffer = rec.adopt_buffer(Arc::new(buffer));
+        self.posed.push(PosedVertices {
+            buffer,
+            size,
+            used: tick,
+        });
+        buffer
     }
 
     /// The buffer to trace a frame of `size` into and what denoises it, when `denoise` asks for it,
@@ -122,13 +189,6 @@ impl TracedFrames {
         size: Size,
         denoise: bool,
     ) -> (BufRef, Option<Result<Arc<DenoisedFrame>, String>>) {
-        self.frames.retain(|frame| {
-            let keep = frame.used + KEPT_FRAMES > tick;
-            if !keep {
-                rec.forget_buffer(frame.buffer);
-            }
-            keep
-        });
         let denoiser = denoise.then(|| {
             self.denoiser
                 .get_or_insert_with(|| Denoiser::open(rec.device(), rec.denoiser_dir()))
@@ -263,9 +323,6 @@ pub(super) fn unsupported(cx: &FrameCx<'_>, collected: &Collected) -> Option<&'s
         return Some("the GPU or its driver doesn't support it");
     }
     collected.scene.objects.iter().find_map(|object| {
-        if object.first_joint.is_some() || object.morph.is_some() {
-            return Some("the scene has a skinned or morphed model");
-        }
         if object.surface.projector.is_some() {
             return Some("the scene has a projected texture");
         }
@@ -316,20 +373,82 @@ struct TracedScene {
     rows: Vec<GpuTraced>,
     buffers: Table<BufRef>,
     textures: Table<TexRef>,
+    poses: Vec<Pose>,
     /// Whether some surface lets part of the light through its shadow.
     clear_casters: bool,
 }
 
+/// The vertices of a skinned or morphed object, posed for the frame. Its blended copies share them.
+struct Pose {
+    first_index: u32,
+    index_count: u32,
+    /// Where its joints and morph target weights start.
+    joints: Option<u32>,
+    weights: Option<u32>,
+    mesh: GpuMesh,
+    /// Its row among the objects.
+    object: u32,
+    vertices: BufRef,
+}
+
 impl TracedScene {
-    fn of(collected: &Collected, draws: &Draws<GpuMesh, TexRef>, camera_mirrored: bool) -> Self {
+    /// `posed` gives a buffer to pose the vertices of another into, one apart from those it lists.
+    fn of(
+        collected: &Collected,
+        draws: &Draws<GpuMesh, TexRef>,
+        camera_mirrored: bool,
+        mut posed: impl FnMut(BufRef, &[BufRef]) -> BufRef,
+    ) -> Self {
         let mut traced = Self::default();
         for row in &draws.rows {
-            traced.add(collected, row, camera_mirrored);
+            traced.add(collected, row, camera_mirrored, &mut posed);
         }
         traced
     }
 
-    fn add(&mut self, collected: &Collected, row: &Row, camera_mirrored: bool) {
+    /// The posed vertices of `object`, whose row is `index`, if anything moves them.
+    fn pose(
+        &mut self,
+        object: &Object<GpuMesh, TexRef>,
+        index: u32,
+        posed: &mut impl FnMut(BufRef, &[BufRef]) -> BufRef,
+    ) -> Option<BufRef> {
+        let joints = object.first_joint;
+        let weights = object.morph.map(|(_, weight)| weight);
+        if joints.is_none() && weights.is_none() {
+            return None;
+        }
+        let mut taken = Vec::new();
+        for pose in &self.poses {
+            // A model's primitives have vertices of their own, so one buffer holds them all.
+            let same = pose.mesh == object.mesh && pose.first_index == object.first_index;
+            if same && (pose.joints, pose.weights) == (joints, weights) {
+                return Some(pose.vertices);
+            }
+            if same || pose.mesh != object.mesh {
+                taken.push(pose.vertices);
+            }
+        }
+        let vertices = posed(object.mesh.vertices, &taken);
+        self.poses.push(Pose {
+            first_index: object.first_index,
+            index_count: object.index_count,
+            joints,
+            weights,
+            mesh: object.mesh,
+            object: index,
+            vertices,
+        });
+        Some(vertices)
+    }
+
+    fn add(
+        &mut self,
+        collected: &Collected,
+        row: &Row,
+        camera_mirrored: bool,
+        posed: &mut impl FnMut(BufRef, &[BufRef]) -> BufRef,
+    ) {
         let object = &collected.scene.objects[row.object];
         let surface = &object.surface;
         let index = self.objects.len() as u32;
@@ -340,8 +459,10 @@ impl TracedScene {
             &[],
             camera_mirrored,
         ));
+        let vertices = self.pose(object, index, posed);
         let mesh = TriangleMesh {
-            vertices: object.mesh.vertices,
+            posed: vertices.is_some(),
+            vertices: vertices.unwrap_or(object.mesh.vertices),
             indices: object.mesh.indices,
             first_index: object.first_index,
             index_count: object.index_count,
@@ -509,7 +630,14 @@ pub(super) fn record(
     mip_rasters(cx, &mut collected, &camera, aspect, size)?;
     let draws = Draws::new(&collected.scene.objects, &camera.view())
         .map_err(|error| render_error(node.id, error.to_string()))?;
-    let mut traced = TracedScene::of(&collected, &draws, lumen_3d::mirrors(&camera.world));
+    let tick = cx.tick();
+    let (rec, cache) = cx.scene_cache();
+    cache.traced.retire(rec, tick);
+    let camera_mirrored = lumen_3d::mirrors(&camera.world);
+    let mut traced = TracedScene::of(&collected, &draws, camera_mirrored, |source, taken| {
+        let size = rec.buffer_size(source);
+        cache.traced.posed(rec, tick, size, taken)
+    });
     if traced.instances.is_empty() && !background {
         return Ok(cx.transparent(size));
     }
@@ -571,16 +699,15 @@ pub(super) fn record(
         super::super::mips::RASTER_SAMPLER,
         super::super::mips::raster_sampler,
     );
-    let tick = cx.tick();
+    let objects = cx
+        .rec
+        .storage_parts(&[bytemuck::cast_slice(&traced.objects)]);
+    pose(cx, &collected.scene, &traced.poses, objects)?;
     let (rec, cache) = cx.scene_cache();
     let (pixels, denoised) = cache.traced.frame(rec, tick, size, params.path_denoise);
     let shared = [
         (0, cx.rec.storage_parts(&[bytemuck::bytes_of(&globals)])),
-        (
-            1,
-            cx.rec
-                .storage_parts(&[bytemuck::cast_slice(&traced.objects)]),
-        ),
+        (1, objects),
         (4, lights),
         (23, cx.rec.storage_parts(&[bytemuck::bytes_of(&seen)])),
         (24, Res::Tex(bound.map)),
@@ -687,6 +814,45 @@ pub(super) fn record(
         bounds: None,
         reduced: None,
     })
+}
+
+/// Records the passes that write `poses`, of rows of `objects`.
+fn pose(
+    cx: &mut FrameCx<'_>,
+    scene: &lumen_3d::Scene<GpuMesh, TexRef>,
+    poses: &[Pose],
+    objects: Res,
+) -> crate::Result<()> {
+    if poses.is_empty() {
+        return Ok(());
+    }
+    let program = cx.program(&POSE)?;
+    let (weights, joints) = pose_tables(cx, scene);
+    for pose in poses {
+        let run = cx.rec.uniform(&GpuRun {
+            first: pose.object,
+            count: pose.index_count,
+            ..GpuRun::zeroed()
+        });
+        let bindings = [
+            (1, objects),
+            (2, Res::Buffer(pose.mesh.vertices)),
+            (3, Res::Buffer(pose.mesh.indices)),
+            (5, run),
+            (8, joints),
+            (9, Res::Buffer(pose.mesh.data.unwrap_or(pose.mesh.vertices))),
+            (28, weights),
+            (48, Res::Buffer(pose.vertices)),
+        ];
+        let groups = pose.index_count.div_ceil(64);
+        let dispatch = lumen_gpu::Dispatch {
+            x: groups.min(POSE_ROW),
+            y: groups.div_ceil(POSE_ROW),
+            z: 1,
+        };
+        cx.dispatch(program, &bindings, dispatch);
+    }
+    Ok(())
 }
 
 /// How many submissions trace `samples` paths through each pixel, and how many each traces, the
