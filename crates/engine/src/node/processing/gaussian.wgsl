@@ -4,7 +4,7 @@
 //
 // The kernel is truncated at three sigma, so a pass costs about `3 * sigma`
 // taps. To keep that bounded, larger sigmas are blurred on a copy reduced 4x
-// per axis (quarter) or 16x (sixteenth), then sampled back bilinearly. Around
+// per axis (quarter) or 16x (sixteenth), then sampled back with a cubic B-spline. Around
 // each switch both levels are evaluated and crossfaded, so the output is
 // continuous in sigma. Every entry point is always dispatched; the ones the
 // current sigma does not need return immediately.
@@ -50,9 +50,9 @@ struct GaussianParams {
 const GAUSSIAN_MIN_SIGMA: f32 = 0.001;
 const GAUSSIAN_EXTENT_SIGMAS: f32 = 3.0;
 const GAUSSIAN_MIN_PAIR_WEIGHT: f32 = 1e-30;
-// Variance per axis that box reduction and bilinear sampling add, as a fraction
+// Variance per axis that tent reduction and B-spline sampling add, as a fraction
 // of the square of the reduction factor.
-const GAUSSIAN_RESAMPLE_VARIANCE: f32 = 0.25;
+const GAUSSIAN_RESAMPLE_VARIANCE: f32 = 0.5;
 
 fn gaussian_edge_inside(index: f32, extent: f32) -> f32 {
     return select(0.0, 1.0, index >= 0.0 && index < extent);
@@ -229,8 +229,17 @@ fn gaussian_first_block(factor: f32) -> vec2<f32> {
     return vec2<f32>(params.region.xy / vec2<i32>(i32(factor)));
 }
 
-// Averages the `factor` x `factor` canvas block under each padded output texel
-// of the shifted source with bilinear taps that each cover 2x2 texels.
+// Offset from a block's centre and weight of the bilinear tap over the `index`th pair of
+// pixels on each side, for a tent that reaches `factor` pixels and sums to 1 over both sides.
+fn gaussian_tent_tap(index: i32, factor: f32) -> vec2<f32> {
+    let near = 2.0 * f32(index) + 0.5;
+    let w0 = 1.0 - near / factor;
+    let w1 = w0 - 1.0 / factor;
+    return vec2<f32>(near + w1 / (w0 + w1), (w0 + w1) / factor);
+}
+
+// Averages the shifted source around the `factor` x `factor` canvas block under each padded
+// output texel, weighted by a tent, with bilinear taps that each cover 2x2 texels.
 fn gaussian_reduce(id: vec3<u32>, factor: f32, pad: f32) {
     let size = textureDimensions(out_float);
     if (id.x >= size.x || id.y >= size.y) {
@@ -242,12 +251,20 @@ fn gaussian_reduce(id: vec3<u32>, factor: f32, pad: f32) {
     let taps = i32(factor) / 2;
     var color = vec4<f32>(0.0);
     for (var y = 0; y < taps; y = y + 1) {
+        let row = gaussian_tent_tap(y, factor);
         for (var x = 0; x < taps; x = x + 1) {
-            let delta = vec2<f32>(f32(2 * x - (taps - 1)), f32(2 * y - (taps - 1)));
-            color = color + gaussian_source_tap(tex_a, linear_sampler, center + delta, edge);
+            let column = gaussian_tent_tap(x, factor);
+            let delta = vec2<f32>(column.x, row.x);
+            let mirrored = vec2<f32>(-column.x, row.x);
+            color = color + column.y * row.y * (
+                gaussian_source_tap(tex_a, linear_sampler, center + delta, edge)
+                + gaussian_source_tap(tex_a, linear_sampler, center - delta, edge)
+                + gaussian_source_tap(tex_a, linear_sampler, center + mirrored, edge)
+                + gaussian_source_tap(tex_a, linear_sampler, center - mirrored, edge)
+            );
         }
     }
-    textureStore(out_float, vec2<i32>(id.xy), color / f32(taps * taps));
+    textureStore(out_float, vec2<i32>(id.xy), color);
 }
 
 fn gaussian_reduced_blur(id: vec3<u32>, axis: vec2<f32>, factor: f32, used: bool) {
@@ -295,10 +312,26 @@ fn sixteenth_vertical_main(@builtin(global_invocation_id) id: vec3<u32>) {
     gaussian_reduced_blur(id, vec2<f32>(0.0, 1.0), 16.0, gaussian_uses_sixteenth(params.values.x));
 }
 
-// Samples a padded reduced result at canvas position `canvas`.
+// Samples a padded reduced result at canvas position `canvas` with a cubic B-spline, whose 4x4
+// texels collapse into four bilinear taps.
 fn gaussian_sample_reduced(tex: texture_2d<f32>, canvas: vec2<f32>, factor: f32, pad: f32) -> vec4<f32> {
     let texel = canvas / factor + vec2<f32>(pad) - gaussian_first_block(factor);
-    return textureSampleLevel(tex, linear_sampler, texel / vec2<f32>(textureDimensions(tex)), 0.0);
+    let dims = vec2<f32>(textureDimensions(tex));
+    let base = floor(texel - vec2<f32>(0.5));
+    let f = texel - vec2<f32>(0.5) - base;
+    let g = vec2<f32>(1.0) - f;
+    let w0 = g * g * g / 6.0;
+    let w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
+    let w3 = f * f * f / 6.0;
+    let low = w0 + w1;
+    let high = vec2<f32>(1.0) - low;
+    let a = (base - vec2<f32>(0.5) + w1 / low) / dims;
+    let b = (base + vec2<f32>(1.5) + w3 / high) / dims;
+    let top = low.x * textureSampleLevel(tex, linear_sampler, a, 0.0)
+        + high.x * textureSampleLevel(tex, linear_sampler, vec2<f32>(b.x, a.y), 0.0);
+    let bottom = low.x * textureSampleLevel(tex, linear_sampler, vec2<f32>(a.x, b.y), 0.0)
+        + high.x * textureSampleLevel(tex, linear_sampler, b, 0.0);
+    return low.y * top + high.y * bottom;
 }
 
 // Final full-resolution pass: crossfades the vertical blur of the horizontal
