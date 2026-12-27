@@ -65,14 +65,22 @@ pub(crate) struct GpuMesh {
 }
 
 pub(crate) fn storage_buffer(rec: &mut Recorder, label: &str, contents: &[u8]) -> BufRef {
-    let buffer = wgpu::util::DeviceExt::create_buffer_init(
-        rec.device(),
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage: rec.mesh_usage(),
-        },
-    );
+    let size = contents
+        .len()
+        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+    let buffer = rec.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as u64,
+        usage: rec.mesh_usage(),
+        mapped_at_creation: size > 0,
+    });
+    // A buffer the GPU had no memory for doesn't map, and fails the frame when it is submitted.
+    if size > 0 {
+        if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
+            mapped.slice(..contents.len()).copy_from_slice(contents);
+        }
+        buffer.unmap();
+    }
     rec.adopt_buffer(Arc::new(buffer))
 }
 

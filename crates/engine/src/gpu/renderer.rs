@@ -198,9 +198,7 @@ impl GpuCompositionRenderer {
     pub async fn new_with_settings(settings: &lumen_gpu::GpuSettings) -> crate::Result<Self> {
         let renderer = lumen_gpu::Renderer::new_with_settings(settings)
             .await
-            .map_err(|error| RenderError::Gpu {
-                details: error.to_string(),
-            })?;
+            .map_err(open_failed)?;
         tracing::debug!(target: "lumen_render", "created gpu composition renderer");
         Ok(Self::from_renderer(renderer))
     }
@@ -631,7 +629,8 @@ impl GpuCompositionRenderer {
         });
         self.frame_open = true;
         let open = OpenFrame(self);
-        let text = open.0.record(composition, frame, media)?;
+        let recorded = open.0.record(composition, frame, media);
+        let text = open.0.within_memory(recorded)?;
         Ok(BoundFrame { open, text })
     }
 
@@ -703,6 +702,17 @@ impl GpuCompositionRenderer {
         })
     }
 
+    /// `result`, or that the GPU ran out of memory once it has, whatever failed after it.
+    fn within_memory<T>(&self, result: crate::Result<T>) -> crate::Result<T> {
+        match self.renderer.memory().exhausted() {
+            None => result,
+            Some(details) => Err(RenderError::OutOfMemory {
+                details: details.to_string(),
+            }
+            .into()),
+        }
+    }
+
     pub fn gpu_renderer(&self) -> &lumen_gpu::Renderer {
         &self.renderer
     }
@@ -744,7 +754,7 @@ impl<'r> BoundFrame<'r> {
             .graph
             .upload(&text, renderer.text_atlas_texture.as_deref());
         renderer.media_texture_cache.evict();
-        uploaded?;
+        renderer.within_memory(uploaded)?;
         Ok(UploadedFrame(open))
     }
 }
@@ -752,7 +762,8 @@ impl<'r> BoundFrame<'r> {
 impl UploadedFrame<'_> {
     /// Submits the frame. A failure abandons it.
     pub fn submit(self) -> crate::Result<RenderedFrame> {
-        self.0.0.submit_recorded()
+        let submitted = self.0.0.submit_recorded();
+        self.0.0.within_memory(submitted)
     }
 }
 
@@ -762,6 +773,15 @@ impl Drop for OpenFrame<'_> {
         if !std::thread::panicking() {
             self.0.abandon_open_frame();
         }
+    }
+}
+
+pub(super) fn open_failed(error: anyhow::Error) -> RenderError {
+    let details = format!("{error:#}");
+    if lumen_gpu::is_out_of_memory(&error) {
+        RenderError::OutOfMemory { details }
+    } else {
+        RenderError::Gpu { details }
     }
 }
 

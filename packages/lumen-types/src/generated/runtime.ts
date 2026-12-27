@@ -131,6 +131,8 @@ export type DiagnosticCode =
   | "render.invalid_output_type"
   /** The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed. */
   | "render.gpu"
+  /** The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once. */
+  | "render.out_of_memory"
   /** The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit. */
   | "render.limit"
   /** The engine, or a host's resolver or render target, broke a contract the render relies on, such as a poisoned lock or a stale recorded frame uploaded. Not the composition's fault. Trying again helps only for fonts that kept loading, which stay loaded for the next render. */
@@ -205,6 +207,7 @@ export const diagnosticCodes = [
   { code: "render.ambiguous_node_frame", severity: "error", foundBy: "render", meaning: "A node's param was asked for at a frame at which the node is evaluated at several frames of its own, through clips with different timing, a time remap or a motion blur." },
   { code: "render.invalid_output_type", severity: "error", foundBy: "render", meaning: "A node's output had the wrong type for its reader." },
   { code: "render.gpu", severity: "error", foundBy: "render", meaning: "The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed." },
+  { code: "render.out_of_memory", severity: "error", foundBy: "render", meaning: "The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once." },
   { code: "render.limit", severity: "error", foundBy: "render", meaning: "The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit." },
   { code: "render.internal", severity: "error", foundBy: "render", meaning: "The engine, or a host's resolver or render target, broke a contract the render relies on, such as a poisoned lock or a stale recorded frame uploaded. Not the composition's fault. Trying again helps only for fonts that kept loading, which stay loaded for the next render." },
   { code: "render.too_deeply_nested", severity: "error", foundBy: "check, render", meaning: "A node is more than 48 nodes deep, counting through clips. Flatten the chain: put many layers in one `multimerge` instead of chaining `merge`s, and combine consecutive transforms or adjustments." },

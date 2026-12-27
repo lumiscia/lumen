@@ -1102,6 +1102,11 @@ pub enum RenderError {
     #[code("render.gpu")]
     #[error("GPU render failed: {details}")]
     Gpu { details: String },
+    /// The device has no memory left for what the composition draws, or none under the limit the
+    /// host set.
+    #[code("render.out_of_memory")]
+    #[error("the GPU ran out of memory: {details}")]
+    OutOfMemory { details: String },
     /// The composition needs more than the device or the engine allows, such as a frame whose data
     /// doesn't fit the device's buffers.
     #[code("render.limit")]
@@ -1152,6 +1157,7 @@ impl RenderError {
             | Self::TooDeeplyNested { at, .. } => Some(at),
             Self::FrameOutOfRange { .. }
             | Self::Gpu { .. }
+            | Self::OutOfMemory { .. }
             | Self::Limit { .. }
             | Self::Internal { .. } => None,
         }

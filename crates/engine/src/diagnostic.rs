@@ -461,6 +461,11 @@ pub const CODE_DOCS: &[CodeDoc] = &[
         meaning: "The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed.",
     },
     CodeDoc {
+        code: "render.out_of_memory",
+        found_by: FoundBy::Render,
+        meaning: "The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once.",
+    },
+    CodeDoc {
         code: "render.limit",
         found_by: FoundBy::Render,
         meaning: "The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit.",
@@ -729,6 +734,7 @@ fn locate(error: &LumenError, document: &Value) -> (String, Option<NodeId>) {
             | RenderError::TooDeeplyNested { at: place, .. } => at(place, ""),
             RenderError::FrameOutOfRange { .. }
             | RenderError::Gpu { .. }
+            | RenderError::OutOfMemory { .. }
             | RenderError::Limit { .. }
             | RenderError::Internal { .. } => (String::new(), None),
         },
