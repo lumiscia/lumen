@@ -1,5 +1,5 @@
 {
-  "lumenSchemaVersion": "0.8",
+  "lumenSchemaVersion": "0.9",
   "metadata": { "name": "Clips" },
   "timeline": { "fps": 30, "duration_frames": 300 },
   "render_settings": { "width": 1280, "height": 720 },

@@ -1,5 +1,26 @@
 # @lumiscia/lumen-sdk
 
+## 0.9.0-beta.1
+
+### Minor Changes
+
+- 6a654b8: A succeeded render has `diagnostics`, the warnings it rendered with, each with its code, so a missing font or a scene drawn without path tracing no longer looks like a clean render. `lumen-server` sends them as `render.diagnostics`.
+
+### Patch Changes
+
+- Updated dependencies [8afbfbd]
+- Updated dependencies [2ccbca9]
+- Updated dependencies [2f72934]
+- Updated dependencies [4c32884]
+- Updated dependencies [a69c364]
+- Updated dependencies [829922d]
+- Updated dependencies [17b017c]
+- Updated dependencies [f7d4cc7]
+- Updated dependencies [6a654b8]
+- Updated dependencies [898fbd1]
+- Updated dependencies [e0814f8]
+  - @lumiscia/lumen-types@0.9.0-beta.1
+
 ## 0.8.3
 
 ### Patch Changes
