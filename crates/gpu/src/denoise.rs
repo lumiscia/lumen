@@ -1,6 +1,6 @@
 //! Denoises path traced frames with Intel Open Image Denoise, loaded at run time where it is
-//! installed. On a GPU it supports, it reads and writes the memory the frame was traced into;
-//! elsewhere the frame is copied out to the CPU and back.
+//! installed. On a GPU it shares memory with, it reads and writes the memory the frame was traced
+//! into; elsewhere, such as on the CPU, the frame is copied out and back.
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -24,6 +24,7 @@ const LIBRARY: &str = if cfg!(windows) {
 type Handle = NonNull<c_void>;
 
 const DEVICE_CPU: c_int = 1;
+const DEVICE_METAL: c_int = 5;
 const FORMAT_FLOAT3: c_int = 3;
 const FORMAT_HALF: c_int = 257;
 const FORMAT_HALF3: c_int = 259;
@@ -32,7 +33,7 @@ const MEMORY_OPAQUE_FD: c_int = 1;
 
 macro_rules! api {
     ($($field:ident: $symbol:literal, fn($($arg:ty),*) $(-> $result:ty)?;)*) => {
-        #[cfg_attr(not(all(target_os = "linux", feature = "vulkan")), allow(dead_code))]
+        #[allow(dead_code)]
         /// The library's functions, whose pointers live as long as `_library`.
         struct Api {
             $($field: unsafe extern "C" fn($($arg),*) $(-> $result)?,)*
@@ -61,6 +62,7 @@ api! {
     device_error: b"oidnGetDeviceError", fn(Option<Handle>, *mut *const c_char) -> c_int;
     new_buffer: b"oidnNewBuffer", fn(Handle, usize) -> Option<Handle>;
     new_buffer_from_fd: b"oidnNewSharedBufferFromFD", fn(Handle, c_int, c_int, usize) -> Option<Handle>;
+    new_buffer_from_metal: b"oidnNewSharedBufferFromMetal", fn(Handle, *const c_void) -> Option<Handle>;
     write_buffer: b"oidnWriteBuffer", fn(Handle, usize, usize, *const c_void);
     read_buffer: b"oidnReadBuffer", fn(Handle, usize, usize, *mut c_void);
     release_buffer: b"oidnReleaseBuffer", fn(Handle);
@@ -87,7 +89,7 @@ pub struct NoisyPixels {
     pub shade: usize,
 }
 
-/// The library, on the GPU it shares memory with or on the CPU.
+/// The library, on a GPU or on the CPU.
 pub struct Denoiser {
     api: Api,
     device: Handle,
@@ -110,25 +112,34 @@ impl Denoiser {
     /// Loads the library from `source`, for frames drawn on `device`.
     pub fn open(device: &wgpu::Device, source: &DenoiserSource) -> Result<Arc<Self>, String> {
         let api = load(source)?;
+        // The library takes one commit per device, and `metal_device` makes its own.
+        let commit = |handle| {
+            // SAFETY: The handle is live.
+            unsafe { (api.commit_device)(handle) };
+            handle
+        };
         // SAFETY: The id is 16 bytes, as the library reads.
         let by_id = device_id(device)
-            .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) });
-        let handle = match by_id {
+            .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) })
+            .map(commit);
+        let handle = match by_id.or_else(|| metal_device(&api)) {
             Some(handle) => handle,
             None => {
                 // That the GPU isn't among the library's is an error it keeps until it is read.
                 error(&api, None);
                 // SAFETY: Takes a device type.
-                unsafe { (api.new_device)(DEVICE_CPU) }.ok_or_else(|| {
+                let cpu = unsafe { (api.new_device)(DEVICE_CPU) }.map(commit);
+                cpu.ok_or_else(|| {
                     error(&api, None).unwrap_or_else(|| "it has no device".to_string())
                 })?
             }
         };
         // SAFETY: The handle is live and the names end in 0.
-        let memory = unsafe {
-            (api.commit_device)(handle);
-            (api.device_int)(handle, c"externalMemoryTypes".as_ptr())
+        let (memory, kind) = unsafe {
+            let int = |name: &CStr| (api.device_int)(handle, name.as_ptr());
+            (int(c"externalMemoryTypes"), int(c"type"))
         };
+        tracing::info!(target: "lumen_gpu", on_cpu = kind == DEVICE_CPU, "opened Open Image Denoise");
         let denoiser = Self {
             api,
             device: handle,
@@ -211,7 +222,40 @@ impl Denoiser {
         Ok(Some((exported.buffer_arc(), memory)))
     }
 
-    #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[allow(clippy::type_complexity)]
+    fn shared(
+        &self,
+        device: &wgpu::Device,
+        _: &wgpu::Queue,
+        bytes: usize,
+    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, String> {
+        use objc2::rc::Retained;
+
+        // SAFETY: The device is live and the name ends in 0.
+        if unsafe { (self.api.device_int)(self.device, c"type".as_ptr()) } != DEVICE_METAL {
+            return Ok(None);
+        }
+        let label = Some("lumen denoised frame");
+        let usage = wgpu::BufferUsages::STORAGE;
+        let shared = crate::metal::private_buffer(device, label, bytes as u64, usage);
+        let Ok((buffer, raw)) = shared else {
+            return Ok(None);
+        };
+        // SAFETY: The device is a Metal one, and the import retains the buffer.
+        let memory =
+            unsafe { (self.api.new_buffer_from_metal)(self.device, Retained::as_ptr(&raw).cast()) };
+        if let Err(error) = self.check() {
+            tracing::warn!(target: "lumen_gpu", error, "copying frames to denoise them");
+            return Ok(None);
+        }
+        Ok(Some((Arc::new(buffer), memory)))
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "vulkan"),
+        all(target_os = "macos", feature = "metal")
+    )))]
     #[allow(clippy::type_complexity)]
     fn shared(
         &self,
@@ -433,6 +477,28 @@ fn load_file(path: &Path) -> Result<Api, String> {
     unsafe { Library::new(path) }
         .and_then(Api::new)
         .map_err(|error| error.to_string())
+}
+
+/// The library's device on an Apple GPU, committed, when it supports the GPU.
+fn metal_device(api: &Api) -> Option<Handle> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // SAFETY: Takes a device type, and the handle is live until it is released.
+    unsafe {
+        let device = (api.new_device)(DEVICE_METAL);
+        if let Some(device) = device {
+            (api.commit_device)(device);
+        }
+        if let Some(error) = error(api, device) {
+            tracing::warn!(target: "lumen_gpu", error, "denoising on the CPU");
+            if let Some(device) = device {
+                (api.release_device)(device);
+            }
+            return None;
+        }
+        device
+    }
 }
 
 /// Takes the last error of `device`, or of the library when there is none.

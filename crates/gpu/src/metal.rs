@@ -1,7 +1,9 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use objc2::rc::Retained;
+use objc2_metal::{MTLDevice, MTLResourceOptions};
 
 pub type Objc2MetalDevice = objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>;
+type Objc2MetalBuffer = objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>;
 pub type Objc2MetalTexture = objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>;
 
 pub fn metal_device_from_wgpu(device: &wgpu::Device) -> Result<Retained<Objc2MetalDevice>> {
@@ -10,6 +12,31 @@ pub fn metal_device_from_wgpu(device: &wgpu::Device) -> Result<Retained<Objc2Met
         bail!("wgpu device is not using the Metal backend");
     };
     Ok(hal_device.raw_device().clone())
+}
+
+/// A zeroed buffer in the GPU's own memory, for wgpu and as Metal's.
+pub(crate) fn private_buffer(
+    device: &wgpu::Device,
+    label: Option<&str>,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> Result<(wgpu::Buffer, Retained<Objc2MetalBuffer>)> {
+    let raw = metal_device_from_wgpu(device)?
+        .newBufferWithLength_options(size as usize, MTLResourceOptions::StorageModePrivate)
+        .context("Metal couldn't allocate a buffer")?;
+    // SAFETY: The buffer is `device`'s, of `size` bytes, and Metal zeroes it.
+    let buffer = unsafe {
+        device.create_buffer_from_hal::<wgpu::hal::api::Metal>(
+            wgpu::hal::metal::Device::buffer_from_raw(raw.clone(), size),
+            &wgpu::BufferDescriptor {
+                label,
+                size,
+                usage,
+                mapped_at_creation: false,
+            },
+        )
+    };
+    Ok((buffer, raw))
 }
 
 /// Wraps a Metal texture as a wgpu texture.
