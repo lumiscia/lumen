@@ -1215,6 +1215,51 @@ fn a_session_renders_what_single_renders_do_and_builds_programs_once() {
     assert!(setup.nothing_left_behind());
 }
 
+/// Runs on lavapipe, which reports a memory budget where wgpu ignores AMD's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_render_past_the_memory_limit_fails_and_releases_its_renderer() {
+    let setup = Setup::new();
+    let settings = |percent| lumen_gpu::GpuSettings {
+        force_fallback_adapter: true,
+        memory_limit_percent: Some(percent),
+        ..Default::default()
+    };
+    let render = |session: &mut RenderSession, side: u32, output: RenderOutput| {
+        let composition = parse_composition(&json!({
+            "timeline": { "fps": FPS, "duration_frames": 2 },
+            "render_settings": { "width": side, "height": side },
+            "nodes": [
+                { "id": 1, "type": "background", "params": { "paint": [255, 0, 0, 255], "width": side, "height": side } },
+                { "id": 2, "type": "media_output" }
+            ],
+            "connections": [{ "from_node": 1, "from_port": "output", "to_node": 2, "to_port": "source" }]
+        }))
+        .unwrap();
+        session.render(&composition, &setup.options(output), &mut |_| {})
+    };
+    let png = || RenderOutput::of(OutputFormat::Png);
+    if pollster::block_on(lumen_gpu::Renderer::new_with_settings(&settings(100))).is_err() {
+        return;
+    }
+
+    let mut full = RenderSession::new(settings(1));
+    // Lavapipe counts all the memory the machine uses, which is more than 1% of it.
+    let error = render(&mut full, 16, png()).unwrap_err();
+    assert_eq!(error.code().as_str(), "render.out_of_memory", "{error:?}");
+
+    let mut session = (2..=100)
+        .map(|percent| RenderSession::new(settings(percent)))
+        .find_map(|mut session| render(&mut session, 16, png()).is_ok().then_some(session))
+        .expect("the machine has memory for a small render");
+    for output in [png(), video(FrameRange::default())] {
+        let error = render(&mut session, 12_288, output).unwrap_err();
+        assert_eq!(error.code().as_str(), "render.out_of_memory", "{error:?}");
+        assert!(!error.retryable());
+        assert!(!session.is_open());
+    }
+}
+
 #[test]
 fn a_session_reads_media_again_and_releases_its_renderer_when_a_render_fails() {
     let setup = Setup::new();

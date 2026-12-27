@@ -478,6 +478,12 @@
           "severity": "error"
         },
         {
+          "code": "render.out_of_memory",
+          "foundBy": "render",
+          "meaning": "The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once.",
+          "severity": "error"
+        },
+        {
           "code": "render.limit",
           "foundBy": "render",
           "meaning": "The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit.",

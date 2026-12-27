@@ -1,6 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, PoisonError};
-use std::{env, sync::Arc};
+use std::{
+    env,
+    sync::{Arc, OnceLock},
+};
 
 use crate::FrameError;
 
@@ -16,6 +19,7 @@ pub struct Renderer {
     pub queue: wgpu::Queue,
     adapter_info: Option<wgpu::AdapterInfo>,
     pub denoiser: DenoiserSource,
+    memory: MemoryWatch,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
 }
@@ -69,6 +73,48 @@ impl SubmittedExternalTexture {
     }
 }
 
+/// Whether a device has run out of memory, after which what it draws can't be trusted and a new
+/// renderer has to be opened. Only native devices this crate opened are watched.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryWatch(Arc<OnceLock<String>>);
+
+impl MemoryWatch {
+    /// What the device had no memory for, once it has run out.
+    pub fn exhausted(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+
+    /// Notes when `device` runs out of memory in place of the panic wgpu raises. The errors that
+    /// using the missing resources then causes are only logged, and any other error still panics.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn device(device: &wgpu::Device) -> Self {
+        let watch = Self::default();
+        let noted = watch.clone();
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            if let wgpu::Error::OutOfMemory { source } = &error {
+                let _ = noted.0.set(source.to_string());
+            } else if noted.exhausted().is_none() {
+                panic!("wgpu error: {error}");
+            }
+            tracing::debug!(target: "lumen_gpu", %error, "GPU out of memory");
+        }));
+        watch
+    }
+}
+
+/// Whether opening a renderer failed with `error` because the GPU had no memory for its device.
+/// wgpu's error for that has no type to match on, only the text of the one it wraps.
+pub fn is_out_of_memory(error: &anyhow::Error) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return error.root_cause().to_string()
+        == wgpu::wgc::device::DeviceError::OutOfMemory.to_string();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Where Open Image Denoise, which denoises path traced frames, is loaded from when the first of
 /// them is drawn.
 #[derive(Debug, Clone, Default)]
@@ -94,6 +140,10 @@ pub struct GpuSettings {
     pub backend_options: wgpu::BackendOptions,
     pub power_preference: wgpu::PowerPreference,
     pub force_fallback_adapter: bool,
+    /// The percentage of the GPU memory the driver offers this process past which a render fails
+    /// for lack of memory, rather than taking the rest. It counts what every renderer in the
+    /// process holds, and applies only on Vulkan, where the driver reports a budget, and D3D12.
+    pub memory_limit_percent: Option<u8>,
     pub denoiser: DenoiserSource,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pub pipeline_cache: crate::PipelineCacheMode,
@@ -111,6 +161,7 @@ impl Default for GpuSettings {
             backend_options: wgpu::BackendOptions::default(),
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
+            memory_limit_percent: None,
             denoiser: DenoiserSource::Installed,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: crate::PipelineCacheMode::Disabled,
@@ -124,6 +175,7 @@ struct InstanceKey {
     backends: wgpu::Backends,
     flags: wgpu::InstanceFlags,
     backend_options: String,
+    memory_limit_percent: Option<u8>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -131,7 +183,8 @@ static INSTANCES: Mutex<Vec<(InstanceKey, wgpu::Instance)>> = Mutex::new(Vec::ne
 
 impl GpuSettings {
     /// The defaults, overridden by wgpu's environment variables (`WGPU_BACKEND`,
-    /// `WGPU_POWER_PREF`, ...) and `LUMEN_GPU_FORCE_FALLBACK_ADAPTER`. Set `WGPU_DISCARD_HAL_LABELS=0`
+    /// `WGPU_POWER_PREF`, ...), `LUMEN_GPU_FORCE_FALLBACK_ADAPTER` and
+    /// `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Set `WGPU_DISCARD_HAL_LABELS=0`
     /// to keep resource names in GPU captures.
     pub fn from_env() -> Self {
         let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -146,6 +199,7 @@ impl GpuSettings {
             power_preference: wgpu::PowerPreference::from_env()
                 .unwrap_or(wgpu::PowerPreference::HighPerformance),
             force_fallback_adapter: env_flag("LUMEN_GPU_FORCE_FALLBACK_ADAPTER"),
+            memory_limit_percent: env_percent("LUMEN_GPU_MEMORY_LIMIT_PERCENT"),
             denoiser: match std::env::var_os("LUMEN_OIDN_DIR") {
                 Some(folder) => DenoiserSource::Folder(folder.into()),
                 None => DenoiserSource::Installed,
@@ -202,6 +256,7 @@ impl GpuSettings {
         descriptor.backends = self.backends;
         descriptor.flags = self.flags;
         descriptor.backend_options = self.backend_options.clone();
+        descriptor.memory_budget_thresholds.for_resource_creation = self.memory_limit_percent;
         descriptor
     }
 
@@ -217,6 +272,7 @@ impl GpuSettings {
                 backends: descriptor.backends,
                 flags: descriptor.flags,
                 backend_options: format!("{:?}", descriptor.backend_options),
+                memory_limit_percent: self.memory_limit_percent,
             };
             let mut instances = INSTANCES.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, instance)) = instances.iter().find(|(existing, _)| *existing == key) {
@@ -355,14 +411,28 @@ impl Renderer {
             })
             .await
             .context("create wgpu device")?;
-        Ok((
-            Self::from_device_with_adapter_info(device, queue, Some(adapter_info)),
-            (),
-        ))
+        Ok((Self::from_opened_device(device, queue, adapter_info), ()))
     }
 
     pub fn from_device(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         Self::from_device_with_adapter_info(device, queue, None)
+    }
+
+    /// A renderer on a device this crate opened, whose uncaptured errors are its to handle.
+    pub(crate) fn from_opened_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+    ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let memory = MemoryWatch::device(&device);
+        // The browser reports uncaptured errors itself.
+        #[cfg(target_arch = "wasm32")]
+        let memory = MemoryWatch::default();
+        Self {
+            memory,
+            ..Self::from_device_with_adapter_info(device, queue, Some(adapter_info))
+        }
     }
 
     pub fn from_device_with_adapter_info(
@@ -375,9 +445,14 @@ impl Renderer {
             queue,
             adapter_info,
             denoiser: DenoiserSource::Installed,
+            memory: MemoryWatch::default(),
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
         }
+    }
+
+    pub fn memory(&self) -> &MemoryWatch {
+        &self.memory
     }
 
     /// `None` for a device created outside this crate.
@@ -539,6 +614,17 @@ pub(crate) fn env_flag(name: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// A whole percentage from 1 to 100, with or without its sign.
+fn env_percent(name: &str) -> Option<u8> {
+    let value = env::var(name).ok()?;
+    let percent = value.trim().trim_end_matches('%').parse().ok();
+    let percent = percent.filter(|percent| (1..=100).contains(percent));
+    if percent.is_none() {
+        tracing::warn!(target: "lumen_gpu", name, value, "not a percentage from 1 to 100, so ignored");
+    }
+    percent
 }
 
 #[cfg(test)]

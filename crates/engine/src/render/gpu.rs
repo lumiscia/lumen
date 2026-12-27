@@ -543,6 +543,14 @@ impl<'a> VideoRender<'a> {
 
     /// [`Self::run`], also returning the renderer when a session may keep it.
     pub(super) fn run_for_session(
+        self,
+        on_progress: &mut dyn FnMut(RenderProgress),
+    ) -> Result<(RenderReport, Option<HeldRenderer>), Error> {
+        let memory = self.job.renderer.gpu_renderer().memory().clone();
+        Error::within_memory(self.run_frames(on_progress), &memory)
+    }
+
+    fn run_frames(
         mut self,
         on_progress: &mut dyn FnMut(RenderProgress),
     ) -> Result<(RenderReport, Option<HeldRenderer>), Error> {

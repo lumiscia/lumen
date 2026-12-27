@@ -115,10 +115,7 @@ impl Renderer {
                 queue_families,
             }
         };
-        Ok((
-            Self::from_device_with_adapter_info(device, queue, Some(adapter_info)),
-            video,
-        ))
+        Ok((Self::from_opened_device(device, queue, adapter_info), video))
     }
 }
 
