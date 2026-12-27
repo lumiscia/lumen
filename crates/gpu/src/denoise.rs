@@ -1,6 +1,6 @@
 //! Denoises path traced frames with Intel Open Image Denoise, loaded at run time where it is
 //! installed. On a GPU it shares memory with, it reads and writes the memory the frame was traced
-//! into; elsewhere, on Apple's GPUs and on the CPU, the frame is copied out and back.
+//! into; elsewhere, such as on the CPU, the frame is copied out and back.
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -33,7 +33,7 @@ const MEMORY_OPAQUE_FD: c_int = 1;
 
 macro_rules! api {
     ($($field:ident: $symbol:literal, fn($($arg:ty),*) $(-> $result:ty)?;)*) => {
-        #[cfg_attr(not(all(target_os = "linux", feature = "vulkan")), allow(dead_code))]
+        #[allow(dead_code)]
         /// The library's functions, whose pointers live as long as `_library`.
         struct Api {
             $($field: unsafe extern "C" fn($($arg),*) $(-> $result)?,)*
@@ -62,6 +62,7 @@ api! {
     device_error: b"oidnGetDeviceError", fn(Option<Handle>, *mut *const c_char) -> c_int;
     new_buffer: b"oidnNewBuffer", fn(Handle, usize) -> Option<Handle>;
     new_buffer_from_fd: b"oidnNewSharedBufferFromFD", fn(Handle, c_int, c_int, usize) -> Option<Handle>;
+    new_buffer_from_metal: b"oidnNewSharedBufferFromMetal", fn(Handle, *const c_void) -> Option<Handle>;
     write_buffer: b"oidnWriteBuffer", fn(Handle, usize, usize, *const c_void);
     read_buffer: b"oidnReadBuffer", fn(Handle, usize, usize, *mut c_void);
     release_buffer: b"oidnReleaseBuffer", fn(Handle);
@@ -221,7 +222,40 @@ impl Denoiser {
         Ok(Some((exported.buffer_arc(), memory)))
     }
 
-    #[cfg(not(all(target_os = "linux", feature = "vulkan")))]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[allow(clippy::type_complexity)]
+    fn shared(
+        &self,
+        device: &wgpu::Device,
+        _: &wgpu::Queue,
+        bytes: usize,
+    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, String> {
+        use objc2::rc::Retained;
+
+        // SAFETY: The device is live and the name ends in 0.
+        if unsafe { (self.api.device_int)(self.device, c"type".as_ptr()) } != DEVICE_METAL {
+            return Ok(None);
+        }
+        let label = Some("lumen denoised frame");
+        let usage = wgpu::BufferUsages::STORAGE;
+        let shared = crate::metal::private_buffer(device, label, bytes as u64, usage);
+        let Ok((buffer, raw)) = shared else {
+            return Ok(None);
+        };
+        // SAFETY: The device is a Metal one, and the import retains the buffer.
+        let memory =
+            unsafe { (self.api.new_buffer_from_metal)(self.device, Retained::as_ptr(&raw).cast()) };
+        if let Err(error) = self.check() {
+            tracing::warn!(target: "lumen_gpu", error, "copying frames to denoise them");
+            return Ok(None);
+        }
+        Ok(Some((Arc::new(buffer), memory)))
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "vulkan"),
+        all(target_os = "macos", feature = "metal")
+    )))]
     #[allow(clippy::type_complexity)]
     fn shared(
         &self,
