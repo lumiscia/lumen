@@ -167,6 +167,14 @@ pub struct Render {
     /// How long rendering took, in milliseconds, once the render has succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// What rendering warned of, once the render has succeeded: each a `Diagnostic` of the runtime
+    /// schema. Absent when there was nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "metadata",
+        schemars(schema_with = "crate::external::diagnostics")
+    )]
+    pub diagnostics: Vec<Value>,
 }
 
 /// The answer to `POST /renders`.

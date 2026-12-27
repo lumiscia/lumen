@@ -611,6 +611,12 @@ describe("Lumen render reading", () => {
     expect(() => read({ id: "r", status: "succeeded" })).toThrow(
       expect.objectContaining({ code: "invalid_response" }),
     );
+    const warning = { severity: "warning", code: "font.fallback", path: "/nodes/0", message: "x" };
+    const url = "/renders/r/artifact";
+    expect(read({ id: "r", status: "succeeded", url })).toMatchObject({ diagnostics: [] });
+    expect(
+      read({ id: "r", status: "succeeded", url, diagnostics: [warning, "junk"] }),
+    ).toMatchObject({ diagnostics: [warning] });
     expect(read({ id: "r", status: "failed" })).toEqual({
       id: "r",
       status: "failed",

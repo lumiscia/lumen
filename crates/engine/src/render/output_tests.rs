@@ -617,7 +617,7 @@ fn rendering_to_a_path_replaces_an_earlier_file_with_the_decodable_output() {
     fs::write(&path, b"earlier").unwrap();
     let options = setup.options(image_format(OutputFormat::Png, range(Some(2), None)));
     let written = render_project_to_path(&ramp(false), &options, &path, &mut |_| {}).unwrap();
-    assert_eq!(written, OutputFormat::Png);
+    assert_eq!(written.format, OutputFormat::Png);
     let png =
         image::load_from_memory_with_format(&fs::read(&path).unwrap(), image::ImageFormat::Png)
             .unwrap();

@@ -1239,6 +1239,26 @@ fn corrupt_media_errors_do_not_reveal_where_it_is_staged_with_gpu() {
 }
 
 #[test]
+fn a_succeeded_render_reports_what_it_warned_of_with_gpu() {
+    let server = Server::start(&[]);
+    let mut text = solid_composition();
+    text["nodes"][0] = json!({ "id": 1, "type": "text", "params": {
+        "content": [{ "text": "a", "font_family": "No Such Family 272" }]
+    } });
+    for (composition, warned) in [
+        (text, json!("font.fallback")),
+        (solid_composition(), json!(null)),
+    ] {
+        let Some((_, render)) = render_outcome(&server, &json!({ "composition": composition }))
+        else {
+            return;
+        };
+        assert_eq!(render["status"], "succeeded", "{render}");
+        assert_eq!(render["diagnostics"][0]["code"], warned, "{render}");
+    }
+}
+
+#[test]
 fn renders_read_only_manifest_media_with_gpu() {
     let fixtures = tempfile::tempdir().expect("fixture directory");
     let secret = fixtures.path().join("secret.png");

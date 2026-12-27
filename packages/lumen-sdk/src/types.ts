@@ -1,5 +1,6 @@
 import type {
   AssetRef,
+  Diagnostic,
   Media,
   MediaKind,
   Render as WireRender,
@@ -110,6 +111,11 @@ export interface SucceededRender extends RenderFields {
   readonly status: "succeeded";
   /** Absolute URL of the output. Pass the render to `download`. */
   readonly url: string;
+  /**
+   * What rendering warned of, such as a font that wasn't found. Codes you don't know may appear.
+   * Empty when there was nothing, or when the host doesn't report warnings.
+   */
+  readonly diagnostics: readonly Diagnostic[];
 }
 
 export interface FailedRender extends RenderFields {
