@@ -1,6 +1,6 @@
 //! Denoises path traced frames with Intel Open Image Denoise, loaded at run time where it is
-//! installed. On a GPU it supports, it reads and writes the memory the frame was traced into;
-//! elsewhere the frame is copied out to the CPU and back.
+//! installed. On a GPU it shares memory with, it reads and writes the memory the frame was traced
+//! into; elsewhere, on Apple's GPUs and on the CPU, the frame is copied out and back.
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -24,6 +24,7 @@ const LIBRARY: &str = if cfg!(windows) {
 type Handle = NonNull<c_void>;
 
 const DEVICE_CPU: c_int = 1;
+const DEVICE_METAL: c_int = 5;
 const FORMAT_FLOAT3: c_int = 3;
 const FORMAT_HALF: c_int = 257;
 const FORMAT_HALF3: c_int = 259;
@@ -87,7 +88,7 @@ pub struct NoisyPixels {
     pub shade: usize,
 }
 
-/// The library, on the GPU it shares memory with or on the CPU.
+/// The library, on a GPU or on the CPU.
 pub struct Denoiser {
     api: Api,
     device: Handle,
@@ -113,7 +114,7 @@ impl Denoiser {
         // SAFETY: The id is 16 bytes, as the library reads.
         let by_id = device_id(device)
             .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) });
-        let handle = match by_id {
+        let handle = match by_id.or_else(|| metal_device(&api)) {
             Some(handle) => handle,
             None => {
                 // That the GPU isn't among the library's is an error it keeps until it is read.
@@ -125,10 +126,14 @@ impl Denoiser {
             }
         };
         // SAFETY: The handle is live and the names end in 0.
-        let memory = unsafe {
+        let (memory, kind) = unsafe {
             (api.commit_device)(handle);
-            (api.device_int)(handle, c"externalMemoryTypes".as_ptr())
+            (
+                (api.device_int)(handle, c"externalMemoryTypes".as_ptr()),
+                (api.device_int)(handle, c"type".as_ptr()),
+            )
         };
+        tracing::info!(target: "lumen_gpu", on_cpu = kind == DEVICE_CPU, "opened Open Image Denoise");
         let denoiser = Self {
             api,
             device: handle,
@@ -433,6 +438,24 @@ fn load_file(path: &Path) -> Result<Api, String> {
     unsafe { Library::new(path) }
         .and_then(Api::new)
         .map_err(|error| error.to_string())
+}
+
+/// The library's device on an Apple GPU, when it supports the GPU.
+fn metal_device(api: &Api) -> Option<Handle> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    // SAFETY: Takes a device type, and the handle is live until it is released.
+    unsafe {
+        let device = (api.new_device)(DEVICE_METAL)?;
+        (api.commit_device)(device);
+        if let Some(error) = error(api, Some(device)) {
+            tracing::warn!(target: "lumen_gpu", error, "denoising on the CPU");
+            (api.release_device)(device);
+            return None;
+        }
+        Some(device)
+    }
 }
 
 /// Takes the last error of `device`, or of the library when there is none.

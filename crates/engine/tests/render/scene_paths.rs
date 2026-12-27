@@ -263,8 +263,7 @@ fn denoising_brings_few_samples_near_many() {
         return;
     }
     let scene = |samples: u32, denoise: bool| {
-        let params =
-            json!({ "path_tracing": true, "path_samples": samples, "path_denoise": denoise });
+        let params = json!({ "path_tracing": true, "path_samples": samples, "path_denoise": denoise, "tone_mapping": "none" });
         render_3d_with(
             params,
             vec![
