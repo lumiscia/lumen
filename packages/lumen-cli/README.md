@@ -47,14 +47,16 @@ if (diagnostics.some(({ code }) => code === "font.fallback")) {
 }
 ```
 
-`files` lists every file written: the output itself for a video, image or contact sheet, and one path per frame for a `%d` sequence. `lumen`'s progress and warnings go to this process's stdout and stderr, as they do on the command line, and `quiet: true` hides them. `signal` stops `lumen` when it aborts. Ctrl-C in a terminal reaches `lumen` as well as the script, but a signal sent to the script alone, as a supervisor does, does not: pass a `signal` and abort it from your own handler to stop a render with the script. A render that is stopped stops before its next frame, removes the unfinished `.lumen-*.partial` file it was writing and keeps any earlier file at the output. On Windows, where `lumen` is ended at once, the partial file is left beside the output. A run that fails rejects with a `LumenCliError`, which holds `exitCode`, `signal` and the end of `stderr`:
+`files` lists every file written: the output itself for a video, image or contact sheet, and one path per frame for a `%d` sequence. `lumen`'s progress and warnings go to this process's stdout and stderr, as they do on the command line, and `quiet: true` hides them. `signal` stops `lumen` when it aborts. Ctrl-C in a terminal reaches `lumen` as well as the script, but a signal sent to the script alone, as a supervisor does, does not: pass a `signal` and abort it from your own handler to stop a render with the script. A render that is stopped stops before its next frame, removes the unfinished `.lumen-*.partial` file it was writing and keeps any earlier file at the output. On Windows, where `lumen` is ended at once, the partial file is left beside the output. A run that fails rejects with a `LumenCliError`, which holds a stable `code`, such as `media.not_found`, each error in `diagnostics`, `exitCode`, `signal` and the end of `stderr`. `code` is `undefined` when `lumen` gave none, as for a flag it doesn't take, and `cli.not_installed` or `cli.not_started` when there was no `lumen` to run:
 
 ```ts
 try {
   await render(composition, { output: "out.mp4", quiet: true });
 } catch (error) {
-  if (error instanceof LumenCliError) {
-    console.error(error.exitCode, error.stderr);
+  if (error instanceof LumenCliError && error.code === "media.not_found") {
+    console.error("upload the missing media first:", error.diagnostics[0]?.message);
+  } else {
+    throw error;
   }
 }
 ```

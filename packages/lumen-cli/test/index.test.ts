@@ -252,7 +252,13 @@ describe("running the binary", () => {
       (caught: unknown) => caught,
     );
     expect(error).toBeInstanceOf(LumenCliError);
-    expect(error).toMatchObject({ exitCode: 3, signal: null, stderr: "lumen failed: boom\n" });
+    expect(error).toMatchObject({
+      code: "media.not_found",
+      diagnostics: [{ code: "media.not_found", message: "boom" }],
+      exitCode: 3,
+      signal: null,
+      stderr: "lumen failed: boom\n",
+    });
     expect(written).toHaveBeenCalledWith("lumen failed: boom\n", expect.any(Function));
 
     written.mockClear();
@@ -266,6 +272,8 @@ describe("running the binary", () => {
     vi.stubEnv("STUB_MODE", "exit-early");
     const large = { padding: "x".repeat(8_000_000) } as unknown as LumenComposition;
     await expect(render(large, { output: "out.mp4", quiet: true })).rejects.toMatchObject({
+      code: undefined,
+      diagnostics: [],
       exitCode: 2,
       stderr: "rejected early\n",
     });

@@ -90,11 +90,11 @@ pub(crate) struct PreviewArgs {
     )]
     max_text_glyphs: u32,
 
-    /// Write the warnings of a finished preview to this file as JSON
+    /// Write what a preview warned of, or the errors it failed with, to this file as JSON
     ///
     /// It holds what `lumen check --format json` prints: `{ "ok", "diagnostics" }`.
     #[arg(long, value_name = "PATH")]
-    report: Option<PathBuf>,
+    pub(super) report: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -216,6 +216,29 @@ fn writes_stills_sequences_and_ranged_videos() {
 }
 
 #[test]
+fn a_failed_render_reports_its_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let report = directory.path().join("report.json");
+    let composition = directory.path().join("bad.json");
+    fs::write(
+        &composition,
+        r#"{ "nodes": [{ "id": 1, "type": "sparkle" }] }"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen"))
+        .args(["render".as_ref(), composition.as_os_str()])
+        .args(["-o".as_ref(), directory.path().join("out.mp4").as_os_str()])
+        .args(["--report".as_ref(), report.as_os_str()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(report["ok"], json!(false));
+    assert_eq!(report["diagnostics"][0]["severity"], json!("error"));
+    assert!(report["diagnostics"][0]["code"].is_string(), "{report}");
+}
+
+#[test]
 fn refuses_ranges_the_timeline_does_not_have_without_writing_anything() {
     let Some(icd) = lavapipe_icd() else { return };
     let directory = tempfile::tempdir().unwrap();

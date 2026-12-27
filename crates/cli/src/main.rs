@@ -36,8 +36,8 @@ fn main() {
     lumen_ffmpeg::raise_open_file_limit();
     let result = match Cli::parse().command {
         Command::Check(args) => check(&args),
-        Command::Render(args) => run(&args).map(|()| true),
-        Command::Preview(args) => preview::preview(&args).map(|()| true),
+        Command::Render(args) => reporting(args.report.as_deref(), run(&args)),
+        Command::Preview(args) => reporting(args.report.as_deref(), preview::preview(&args)),
     };
     interrupt::Interrupt::end_like_the_signal();
     match result {
@@ -50,22 +50,59 @@ fn main() {
     }
 }
 
+/// `result`, once why it failed is in `report`, when `--report` gives one.
+fn reporting(report: Option<&Path>, result: Result<()>) -> Result<bool> {
+    if let Err(error) = &result {
+        let errors = failure_diagnostics(error);
+        if !errors.is_empty()
+            && let Err(unwritten) = write_report(report, errors)
+        {
+            eprintln!("{unwritten:#}");
+        }
+    }
+    result.map(|()| true)
+}
+
+/// Each error of a composition that didn't load, or the one a render ended with. Empty for a
+/// failure that has no code, such as a composition file that can't be read.
+fn failure_diagnostics(error: &anyhow::Error) -> Vec<Diagnostic> {
+    use lumen_engine::{error::LumenError, json::ParseError, render};
+
+    if let Some(parse) = find_cause::<ParseError>(error) {
+        return parse.diagnostics().to_vec();
+    }
+    let render = find_cause::<render::Error>(error);
+    let engine = render
+        .and_then(render::Error::engine_error)
+        .or_else(|| find_cause::<LumenError>(error));
+    let code = render.map(|error| error.code().as_str());
+    let Some(code) = code.or(engine.map(LumenError::code)) else {
+        return Vec::new();
+    };
+    vec![Diagnostic {
+        severity: Severity::Error,
+        code,
+        path: String::new(),
+        node: engine
+            .and_then(|engine| Diagnostic::from_error(engine, &serde_json::Value::Null).node),
+        message: format!("{error:#}"),
+    }]
+}
+
+fn find_cause<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
+    error.chain().find_map(|cause| cause.downcast_ref::<T>())
+}
+
 /// What a failed run prints: a composition that didn't load gives each of its errors as `check`
 /// does, and any other failure the engine's diagnostic code, when the engine failed, and the
 /// whole chain of causes.
 fn failure_line(error: &anyhow::Error) -> String {
-    let parse = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<lumen_engine::json::ParseError>());
-    if let Some(parse) = parse {
+    if let Some(parse) = find_cause::<lumen_engine::json::ParseError>(error) {
         let mut lines: Vec<String> = parse.diagnostics().iter().map(diagnostic_line).collect();
         lines.push(format!("lumen failed: {error}"));
         return lines.join("\n");
     }
-    let engine = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<lumen_engine::error::LumenError>());
-    match engine {
+    match find_cause::<lumen_engine::error::LumenError>(error) {
         Some(engine) => format!("lumen failed ({}): {error:#}", engine.code()),
         None => format!("lumen failed: {error:#}"),
     }
@@ -129,7 +166,7 @@ fn print_warnings(diagnostics: &[Diagnostic]) {
     }
 }
 
-/// Writes what a finished run warned of to `file`, when `--report` gives one.
+/// Writes what a run warned of or failed with to `file`, when `--report` gives one.
 fn write_report(file: Option<&Path>, diagnostics: Vec<Diagnostic>) -> Result<()> {
     let Some(file) = file else {
         return Ok(());

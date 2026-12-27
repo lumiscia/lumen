@@ -134,7 +134,7 @@ pub(super) struct RenderArgs {
     #[arg(long)]
     pub(super) profile_nodes: bool,
 
-    /// Write the warnings of a finished render to this file as JSON
+    /// Write what a render warned of, or the errors it failed with, to this file as JSON
     ///
     /// It holds what `lumen check --format json` prints: `{ "ok", "diagnostics" }`.
     #[arg(long, value_name = "PATH")]
