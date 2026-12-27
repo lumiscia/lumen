@@ -93,13 +93,12 @@ fn renders_and_their_events_match_the_schema() {
             error: None,
             output_bytes: Some(10),
             duration_ms: Some(20),
-            diagnostics: vec![Diagnostic {
-                severity: Severity::Warning,
-                code: "font.fallback",
-                path: "/nodes/0".to_string(),
-                node: None,
-                message: "message".to_string(),
-            }],
+            diagnostics: vec![json!({
+                "severity": "warning",
+                "code": "font.fallback",
+                "path": "/nodes/0",
+                "message": "message",
+            })],
             ..render
         },
     );
