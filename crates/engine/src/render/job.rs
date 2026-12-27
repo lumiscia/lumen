@@ -20,7 +20,9 @@ use super::{
     session::RenderSession,
 };
 
-const MEDIA_PREFETCH_LOOKAHEAD_FRAMES: u32 = 30;
+/// Decoded frames kept ready past the one drawn, for each source. Each takes a whole frame of memory
+/// when decoded on the CPU.
+const MEDIA_PREFETCH_LOOKAHEAD_FRAMES: u32 = 8;
 
 /// The FFmpeg Vulkan device on a renderer's own device, which video decoders and encoders share.
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
