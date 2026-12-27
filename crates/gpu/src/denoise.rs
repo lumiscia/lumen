@@ -111,27 +111,32 @@ impl Denoiser {
     /// Loads the library from `source`, for frames drawn on `device`.
     pub fn open(device: &wgpu::Device, source: &DenoiserSource) -> Result<Arc<Self>, String> {
         let api = load(source)?;
+        // The library takes one commit per device, and `metal_device` makes its own.
+        let commit = |handle| {
+            // SAFETY: The handle is live.
+            unsafe { (api.commit_device)(handle) };
+            handle
+        };
         // SAFETY: The id is 16 bytes, as the library reads.
         let by_id = device_id(device)
-            .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) });
+            .and_then(|id| unsafe { (api.new_device_by_uuid)(id.as_ptr().cast()) })
+            .map(commit);
         let handle = match by_id.or_else(|| metal_device(&api)) {
             Some(handle) => handle,
             None => {
                 // That the GPU isn't among the library's is an error it keeps until it is read.
                 error(&api, None);
                 // SAFETY: Takes a device type.
-                unsafe { (api.new_device)(DEVICE_CPU) }.ok_or_else(|| {
+                let cpu = unsafe { (api.new_device)(DEVICE_CPU) }.map(commit);
+                cpu.ok_or_else(|| {
                     error(&api, None).unwrap_or_else(|| "it has no device".to_string())
                 })?
             }
         };
         // SAFETY: The handle is live and the names end in 0.
         let (memory, kind) = unsafe {
-            (api.commit_device)(handle);
-            (
-                (api.device_int)(handle, c"externalMemoryTypes".as_ptr()),
-                (api.device_int)(handle, c"type".as_ptr()),
-            )
+            let int = |name: &CStr| (api.device_int)(handle, name.as_ptr());
+            (int(c"externalMemoryTypes"), int(c"type"))
         };
         tracing::info!(target: "lumen_gpu", on_cpu = kind == DEVICE_CPU, "opened Open Image Denoise");
         let denoiser = Self {
@@ -440,21 +445,25 @@ fn load_file(path: &Path) -> Result<Api, String> {
         .map_err(|error| error.to_string())
 }
 
-/// The library's device on an Apple GPU, when it supports the GPU.
+/// The library's device on an Apple GPU, committed, when it supports the GPU.
 fn metal_device(api: &Api) -> Option<Handle> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     // SAFETY: Takes a device type, and the handle is live until it is released.
     unsafe {
-        let device = (api.new_device)(DEVICE_METAL)?;
-        (api.commit_device)(device);
-        if let Some(error) = error(api, Some(device)) {
+        let device = (api.new_device)(DEVICE_METAL);
+        if let Some(device) = device {
+            (api.commit_device)(device);
+        }
+        if let Some(error) = error(api, device) {
             tracing::warn!(target: "lumen_gpu", error, "denoising on the CPU");
-            (api.release_device)(device);
+            if let Some(device) = device {
+                (api.release_device)(device);
+            }
             return None;
         }
-        Some(device)
+        device
     }
 }
 

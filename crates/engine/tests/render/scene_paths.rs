@@ -281,7 +281,14 @@ fn denoising_brings_few_samples_near_many() {
     let denoised = render(&mut renderer, &scene(8, true).into(), 0.0, &media);
     if let Some(warning) = renderer.take_diagnostics().first() {
         assert_eq!(warning.code, "scene.denoiser_unavailable");
-        eprintln!("skipped: {}", warning.message);
+        let message = warning.message.to_lowercase();
+        // What Unix and Windows say where the library isn't installed.
+        let missing = ["no such file", "loadlibraryexw"]
+            .iter()
+            .any(|reason| message.contains(reason));
+        let named = std::env::var_os("LUMEN_OIDN_DIR").is_some();
+        assert!(missing && !named, "{message}");
+        eprintln!("skipped: {message}");
         return;
     }
     let noisy = drawn(scene(8, false), &media);
