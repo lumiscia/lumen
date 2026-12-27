@@ -726,6 +726,13 @@
             "description": "When the render was requested, as RFC 3339 in UTC.",
             "type": "string"
           },
+          "diagnostics": {
+            "description": "What rendering warned of, once the render has succeeded: each a `Diagnostic` of the runtime\nschema. Absent when there was nothing.",
+            "items": {
+              "$ref": "runtime.schema.json#/$defs/Diagnostic"
+            },
+            "type": "array"
+          },
           "durationMs": {
             "description": "How long rendering took, in milliseconds, once the render has succeeded.",
             "format": "uint64",

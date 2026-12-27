@@ -13,6 +13,7 @@ use std::{
 
 use crate::{
     composition::Composition,
+    diagnostic::Diagnostic,
     gpu::{DEFAULT_MAX_TEXT_GLYPHS, GpuCompositionRenderer, NodeTiming, OutputAlpha},
 };
 use lumen_ffmpeg::{EncodeCodec, QualityConfig, QualityRequest, VideoEncoderChoice};
@@ -37,6 +38,16 @@ use super::{
 pub struct RenderedOutput {
     pub format: OutputFormat,
     pub bytes: Vec<u8>,
+    /// Warnings rendering raised, such as fonts that fell back.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What [`render_project_to_path`] wrote: a file in `format`.
+#[derive(Debug, Clone)]
+pub struct WrittenOutput {
+    pub format: OutputFormat,
+    /// Warnings rendering raised, such as fonts that fell back.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Renders `composition` as `options.output` says: an MP4, MOV or WebM, a PNG or JPEG of one frame, or a ZIP of
@@ -61,7 +72,7 @@ impl RenderedOutput {
     /// The output `write` writes to a path in a temporary directory of its own, read back.
     pub(super) fn from_temp_file(
         options: &RenderOptions,
-        write: impl FnOnce(&Path) -> Result<OutputFormat, Error>,
+        write: impl FnOnce(&Path) -> Result<WrittenOutput, Error>,
     ) -> Result<Self, Error> {
         let tmp = match &options.config.temp_dir {
             Some(dir) => tempfile::tempdir_in(dir),
@@ -71,15 +82,22 @@ impl RenderedOutput {
         let output_path = tmp
             .path()
             .join(format!("output.{}", options.output.format.extension()));
-        let format = write(&output_path)?;
+        let WrittenOutput {
+            format,
+            diagnostics,
+        } = write(&output_path)?;
         let bytes = fs::read(&output_path)
             .map_err(|err| output_io("failed to read encoded output", err))?;
-        Ok(Self { format, bytes })
+        Ok(Self {
+            format,
+            bytes,
+            diagnostics,
+        })
     }
 }
 
 /// Renders `composition` as [`render_project`] does and writes the output to `path`, replacing any
-/// file there, and returns its format. The output is written to a new file in `path`'s directory
+/// file there. The output is written to a new file in `path`'s directory
 /// and renamed to `path` once it is complete, so a render that fails or is cancelled leaves no file
 /// and keeps any earlier one. A process killed mid-render leaves the new file, named
 /// `.lumen-*.partial.<extension>`, behind.
@@ -88,7 +106,7 @@ pub fn render_project_to_path(
     options: &RenderOptions,
     path: &Path,
     on_progress: &mut dyn FnMut(RenderProgress),
-) -> Result<OutputFormat, Error> {
+) -> Result<WrittenOutput, Error> {
     render_to_path(None, composition, options, path, on_progress)
 }
 
@@ -100,7 +118,7 @@ pub(super) fn render_to_path(
     options: &RenderOptions,
     path: &Path,
     on_progress: &mut dyn FnMut(RenderProgress),
-) -> Result<OutputFormat, Error> {
+) -> Result<WrittenOutput, Error> {
     let format = options.output.format;
     options.output.validate(
         composition.timeline().duration_frames,
@@ -145,7 +163,7 @@ pub(super) fn render_to_path(
     }
     let partial = partial_file(path, format)?;
 
-    let held = if format.is_video() {
+    let (report, held) = if format.is_video() {
         let choice = match &options.encoder {
             Some(choice) => choice.clone(),
             None => resolve_encoder(
@@ -165,7 +183,7 @@ pub(super) fn render_to_path(
             options.cancel.clone(),
             session.as_deref_mut(),
         )?;
-        render.run_for_session(on_progress)?.1
+        render.run_for_session(on_progress)?
     } else {
         let render = ImageRender::open_with(
             composition,
@@ -177,7 +195,7 @@ pub(super) fn render_to_path(
         )?;
         if format.is_still() {
             let mut still = Vec::new();
-            let (_, held) = render.run_for_session(
+            let finished = render.run_for_session(
                 &mut |image| {
                     still = image.bytes;
                     Ok(())
@@ -187,7 +205,7 @@ pub(super) fn render_to_path(
             options.cancel.check()?;
             fs::write(&partial, still)
                 .map_err(|err| output_io("failed to write the output", err))?;
-            held
+            finished
         } else {
             write_archive(
                 render,
@@ -207,7 +225,10 @@ pub(super) fn render_to_path(
     if let (Some(session), Some(held)) = (session, held) {
         session.keep(held);
     }
-    Ok(format)
+    Ok(WrittenOutput {
+        format,
+        diagnostics: report.diagnostics,
+    })
 }
 
 /// A new, empty file beside `path` that is removed when dropped. Its name keeps the format's
@@ -237,7 +258,7 @@ fn output_io(context: &str, error: std::io::Error) -> Error {
 }
 
 /// Runs `render` and stores each of its frames in the ZIP at `path`, named for a timeline whose last
-/// frame is `last_frame`. Returns the renderer when a session may keep it.
+/// frame is `last_frame`. Also returns the renderer when a session may keep it.
 fn write_archive(
     render: ImageRender<'_>,
     last_frame: u32,
@@ -245,7 +266,7 @@ fn write_archive(
     format: OutputFormat,
     limits: &SequenceLimits,
     on_progress: &mut dyn FnMut(RenderProgress),
-) -> Result<Option<HeldRenderer>, Error> {
+) -> Result<(RenderReport, Option<HeldRenderer>), Error> {
     let extension = format.image_extension().expect("a sequence is images");
     let file =
         fs::File::create(path).map_err(|err| output_io("failed to create the archive", err))?;
@@ -259,7 +280,7 @@ fn write_archive(
         ),
         ArchiveError::Io(err) => output_io("failed to write the archive", err),
     };
-    let (_, held) = render.run_for_session(
+    let finished = render.run_for_session(
         &mut |image| {
             total_bytes += image.bytes.len() as u64;
             if total_bytes > limits.max_bytes {
@@ -282,7 +303,7 @@ fn write_archive(
         .map_err(archive_failed)?
         .into_inner()
         .map_err(|err| output_io("failed to write the archive", err.into_error()))?;
-    Ok(held)
+    Ok(finished)
 }
 
 /// What a finished render did and where its time went.
@@ -290,7 +311,7 @@ fn write_archive(
 pub struct RenderReport {
     pub frames: u32,
     /// Warnings rendering raised, such as fonts that fell back.
-    pub diagnostics: Vec<crate::diagnostic::Diagnostic>,
+    pub diagnostics: Vec<Diagnostic>,
     /// Resource reuse and peak transient texture demand over the render.
     pub frame_graph: crate::gpu::FrameGraphStats,
     pub held_bytes: u64,
