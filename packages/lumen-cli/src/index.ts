@@ -13,7 +13,7 @@ import type {
   PreviewOptions,
   RenderOptions,
 } from "./options.js";
-import { LumenCliError, run, type RunResult } from "./run.js";
+import { run, runFailed } from "./run.js";
 
 export { LumenCliError } from "./run.js";
 export type {
@@ -30,12 +30,6 @@ export type {
   RenderOptions,
 } from "./options.js";
 
-function succeeded(result: RunResult): void {
-  if (result.exitCode !== 0) {
-    throw new LumenCliError(result.exitCode, result.signal, result.stderr);
-  }
-}
-
 /** Runs `lumen` with the arguments `args` gives for a report file, and reads what it wrote. */
 async function write(
   composition: CompositionSource,
@@ -47,8 +41,11 @@ async function write(
   try {
     const file = join(directory, "report.json");
     const result = await run(binary, args(file), JSON.stringify(composition), options);
-    succeeded(result);
-    const report = parseReport(await readFile(file, "utf8"));
+    // A run that failed without a code leaves no report.
+    const report = parseReport(await readFile(file, "utf8").catch(() => ""));
+    if (result.exitCode !== 0) {
+      throw runFailed(result, report?.diagnostics ?? []);
+    }
     if (!report) {
       throw new Error("lumen wrote something other than a report");
     }
@@ -103,7 +100,9 @@ export async function check(
       return report;
     }
   }
-  succeeded(result);
+  if (result.exitCode !== 0) {
+    throw runFailed(result, []);
+  }
   throw new Error(`lumen check printed something other than a report: ${result.stdout}`);
 }
 

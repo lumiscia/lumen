@@ -2,25 +2,58 @@ import { spawn } from "node:child_process";
 import process from "node:process";
 import type { Readable, Writable } from "node:stream";
 
+import type { Diagnostic } from "@lumiscia/lumen-types";
+
 const STDERR_TAIL_CHARS = 16_384;
 
-/** `lumen` exited with a failure: a non-zero code, or a signal. */
+/** `lumen` failed: it exited with a non-zero code or by a signal, or it couldn't be started. */
 export class LumenCliError extends Error {
-  /** The exit code, or `null` when a signal ended the process. */
+  /**
+   * Why it failed, where `lumen` gave a code: that of the first error in `diagnostics`, such as
+   * `media.not_found`, or `cli.not_installed` or `cli.not_started` when there was no `lumen` to
+   * run. Codes you don't know may appear.
+   */
+  readonly code: string | undefined;
+  /**
+   * Each error of a composition that didn't load, or the one the run ended with. Empty when it
+   * failed without a code.
+   */
+  readonly diagnostics: readonly Diagnostic[];
+  /** The exit code, or `null` when a signal ended the process or it never started. */
   readonly exitCode: number | null;
   /** The signal that ended the process, such as `"SIGTERM"`, or `null` when it exited. */
   readonly signal: string | null;
   /** The end of what `lumen` wrote to stderr. */
   readonly stderr: string;
 
-  constructor(exitCode: number | null, signal: string | null, stderr: string) {
-    const how = signal === null ? `exited with code ${exitCode}` : `was stopped by ${signal}`;
-    super(`lumen ${how}${stderr.trim() === "" ? "" : `:\n${stderr.trim()}`}`);
+  constructor(message: string, fields: LumenCliErrorFields = {}) {
+    super(message, fields.cause === undefined ? undefined : { cause: fields.cause });
     this.name = "LumenCliError";
-    this.exitCode = exitCode;
-    this.signal = signal;
-    this.stderr = stderr;
+    this.diagnostics = fields.diagnostics ?? [];
+    this.code = fields.code ?? this.diagnostics.find(({ severity }) => severity === "error")?.code;
+    this.exitCode = fields.exitCode ?? null;
+    this.signal = fields.signal ?? null;
+    this.stderr = fields.stderr ?? "";
   }
+}
+
+interface LumenCliErrorFields {
+  readonly cause?: unknown;
+  readonly code?: string;
+  readonly diagnostics?: readonly Diagnostic[];
+  readonly exitCode?: number | null;
+  readonly signal?: string | null;
+  readonly stderr?: string;
+}
+
+/** The error for a run that ended with `result`, whose report held `diagnostics`. */
+export function runFailed(
+  { exitCode, signal, stderr }: RunResult,
+  diagnostics: readonly Diagnostic[],
+): LumenCliError {
+  const how = signal === null ? `exited with code ${exitCode}` : `was stopped by ${signal}`;
+  const printed = stderr.trim() === "" ? "" : `:\n${stderr.trim()}`;
+  return new LumenCliError(`lumen ${how}${printed}`, { diagnostics, exitCode, signal, stderr });
 }
 
 export interface RunOptions {
@@ -91,7 +124,12 @@ export function run(
 
     child.on("error", (error) => {
       finished();
-      reject(new Error(`could not run ${binary}: ${error.message}`, { cause: error }));
+      reject(
+        new LumenCliError(`could not run ${binary}: ${error.message}`, {
+          code: "cli.not_started",
+          cause: error,
+        }),
+      );
     });
     child.on("close", (exitCode, exitSignal) => {
       finished();
