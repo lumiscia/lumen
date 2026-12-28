@@ -209,8 +209,7 @@ impl Recorder {
                             timeout: None,
                         })
                         .map_err(|error| FrameError::Device(error.to_string()))?;
-                    self.host_work[*work as usize](&self.device, &self.queue)
-                        .map_err(FrameError::Device)?;
+                    self.host_work[*work as usize](&self.device, &self.queue)?;
                 }
                 RecordedPass::Clear { texture } => {
                     compute = None;

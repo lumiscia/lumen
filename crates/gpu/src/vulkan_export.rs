@@ -119,9 +119,9 @@ pub(crate) fn exportable_buffer(
         Ok(memory) => memory,
         Err(err) => {
             unsafe { raw_device.destroy_buffer(buffer, None) };
-            return Err(anyhow!(
+            return Err(anyhow::Error::new(err).context(format!(
                 "vkAllocateMemory for exportable buffer failed: {err:?}"
-            ));
+            )));
         }
     };
     let destroy = || unsafe {

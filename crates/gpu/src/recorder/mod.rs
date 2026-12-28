@@ -49,11 +49,17 @@ pub enum FrameError {
     Misuse(String),
     /// The device refused what the recorder built or submitted.
     Device(String),
+    /// Work outside the recorder had no memory left for the frame. The renderer's
+    /// [`MemoryWatch`](crate::MemoryWatch) notes when its own device has none.
+    OutOfMemory(String),
 }
 
 impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::TooLarge(details) | Self::Misuse(details) | Self::Device(details)) = self;
+        let (Self::TooLarge(details)
+        | Self::Misuse(details)
+        | Self::Device(details)
+        | Self::OutOfMemory(details)) = self;
         f.write_str(details)
     }
 }
@@ -335,7 +341,7 @@ pub struct RecorderStats {
 }
 
 /// Work outside the recorder on what the passes before it left, or why it failed.
-pub type HostWork = Box<dyn Fn(&wgpu::Device, &wgpu::Queue) -> Result<(), String> + Send + Sync>;
+pub type HostWork = Box<dyn Fn(&wgpu::Device, &wgpu::Queue) -> Result<()> + Send + Sync>;
 
 pub struct Recorder {
     denoiser: crate::DenoiserSource,

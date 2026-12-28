@@ -1117,13 +1117,15 @@ pub(crate) struct FrameCx<'a> {
 }
 
 /// The error for a failure of the recorder: `render.limit` when the frame's data doesn't fit the
-/// device, `render.internal` when the recorder was misused, and `render.gpu` otherwise.
+/// device, `render.internal` when the recorder was misused, `render.out_of_memory` when there was no
+/// memory for the frame, and `render.gpu` otherwise.
 pub(crate) fn gpu_error(error: lumen_gpu::FrameError) -> crate::error::LumenError {
     let details = error.to_string();
     match error {
         lumen_gpu::FrameError::TooLarge(_) => RenderError::Limit { details },
         lumen_gpu::FrameError::Misuse(_) => RenderError::Internal { details },
         lumen_gpu::FrameError::Device(_) => RenderError::Gpu { details },
+        lumen_gpu::FrameError::OutOfMemory(_) => RenderError::OutOfMemory { details },
     }
     .into()
 }
