@@ -11,11 +11,11 @@ use std::{
 use foldhash::HashMap;
 use lumen_3d::glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
 use lumen_gpu::{
-    BufRef, DenoisedFrame, Denoiser, MeshInstance, NoisyPixels, Recorder, TriangleMesh,
+    BufRef, DenoisedFrame, Denoiser, FrameError, MeshInstance, NoisyPixels, Recorder, TriangleMesh,
 };
 
 use super::*;
-use crate::gpu::frame_graph::dispatch_for;
+use crate::gpu::frame_graph::{dispatch_for, gpu_error};
 
 /// The most mesh buffers and textures a scene may read, as `path.wgsl`'s arrays are sized.
 const MAX_BUFFERS: u32 = 4096;
@@ -112,7 +112,7 @@ const KEPT_FRAMES: u64 = 60;
 /// the vertices of the models they pose.
 #[derive(Default)]
 pub(crate) struct TracedFrames {
-    denoiser: Option<Result<Arc<Denoiser>, String>>,
+    denoiser: Option<Result<Arc<Denoiser>, FrameError>>,
     frames: Vec<TracedFrame>,
     posed: Vec<PosedVertices>,
 }
@@ -180,7 +180,7 @@ impl TracedFrames {
     }
 
     /// The buffer to trace a frame of `size` into and what denoises it, when `denoise` asks for it,
-    /// or why it can't be denoised.
+    /// or why it can't be denoised. Fails when there is no memory to denoise it in.
     #[allow(clippy::type_complexity)]
     fn frame(
         &mut self,
@@ -188,7 +188,7 @@ impl TracedFrames {
         tick: u64,
         size: Size,
         denoise: bool,
-    ) -> (BufRef, Option<Result<Arc<DenoisedFrame>, String>>) {
+    ) -> Result<(BufRef, Option<Result<Arc<DenoisedFrame>, String>>), FrameError> {
         let denoiser = denoise.then(|| {
             self.denoiser
                 .get_or_insert_with(|| Denoiser::open(rec.device(), rec.denoiser()))
@@ -196,7 +196,8 @@ impl TracedFrames {
         });
         let (denoiser, mut missing) = match denoiser {
             Some(Ok(denoiser)) => (Some(denoiser), None),
-            Some(Err(reason)) => (None, Some(reason)),
+            Some(Err(error @ FrameError::OutOfMemory(_))) => return Err(error),
+            Some(Err(error)) => (None, Some(error.to_string())),
             None => (None, None),
         };
         let kept = self
@@ -206,17 +207,18 @@ impl TracedFrames {
         if let Some(frame) = kept {
             frame.used = tick;
             let denoised = missing.map(Err).or(frame.denoised.clone().map(Ok));
-            return (frame.buffer, denoised);
+            return Ok((frame.buffer, denoised));
         }
-        let denoised = denoiser.and_then(|denoiser| {
-            match denoiser.frame(rec.device(), rec.queue(), size, PIXELS) {
-                Ok(frame) => Some(Arc::new(frame)),
-                Err(reason) => {
-                    missing = Some(reason);
-                    None
-                }
+        let made = denoiser.map(|denoiser| denoiser.frame(rec.device(), rec.queue(), size, PIXELS));
+        let denoised = match made {
+            Some(Ok(frame)) => Some(Arc::new(frame)),
+            Some(Err(error @ FrameError::OutOfMemory(_))) => return Err(error),
+            Some(Err(error)) => {
+                missing = Some(error.to_string());
+                None
             }
-        });
+            None => None,
+        };
         let bytes = PIXELS.stride as u64 * u64::from(size.width) * u64::from(size.height);
         let buffer = match &denoised {
             Some(frame) => Arc::clone(frame.buffer()),
@@ -234,7 +236,7 @@ impl TracedFrames {
             denoised: denoised.clone(),
             used: tick,
         });
-        (buffer, missing.map(Err).or(denoised.map(Ok)))
+        Ok((buffer, missing.map(Err).or(denoised.map(Ok))))
     }
 }
 
@@ -704,7 +706,10 @@ pub(super) fn record(
         .storage_parts(&[bytemuck::cast_slice(&traced.objects)]);
     pose(cx, &collected.scene, &traced.poses, objects)?;
     let (rec, cache) = cx.scene_cache();
-    let (pixels, denoised) = cache.traced.frame(rec, tick, size, params.path_denoise);
+    let (pixels, denoised) = cache
+        .traced
+        .frame(rec, tick, size, params.path_denoise)
+        .map_err(gpu_error)?;
     let shared = [
         (0, cx.rec.storage_parts(&[bytemuck::bytes_of(&globals)])),
         (1, objects),
@@ -790,7 +795,13 @@ pub(super) fn record(
             cx.rec.host_work(Box::new(move |device, queue| {
                 frame
                     .denoise(device, queue, clean_guides, shade)
-                    .map_err(|reason| format!("a path traced frame couldn't be denoised: {reason}"))
+                    .map_err(|error| {
+                        let details = format!("a path traced frame couldn't be denoised: {error}");
+                        match error {
+                            FrameError::OutOfMemory(_) => FrameError::OutOfMemory(details),
+                            _ => FrameError::Device(details),
+                        }
+                    })
             }));
         }
         Some(Err(reason)) => cx.warn(

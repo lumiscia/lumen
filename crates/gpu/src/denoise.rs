@@ -11,7 +11,7 @@ use std::{
 
 use libloading::Library;
 
-use crate::{DenoiserSource, Size};
+use crate::{DenoiserSource, FrameError, Size};
 
 const LIBRARY: &str = if cfg!(windows) {
     "OpenImageDenoise.dll"
@@ -23,6 +23,7 @@ const LIBRARY: &str = if cfg!(windows) {
 
 type Handle = NonNull<c_void>;
 
+const ERROR_OUT_OF_MEMORY: c_int = 4;
 const DEVICE_CPU: c_int = 1;
 const DEVICE_METAL: c_int = 5;
 const FORMAT_FLOAT3: c_int = 3;
@@ -110,8 +111,8 @@ impl Drop for Denoiser {
 
 impl Denoiser {
     /// Loads the library from `source`, for frames drawn on `device`.
-    pub fn open(device: &wgpu::Device, source: &DenoiserSource) -> Result<Arc<Self>, String> {
-        let api = load(source)?;
+    pub fn open(device: &wgpu::Device, source: &DenoiserSource) -> Result<Arc<Self>, FrameError> {
+        let api = load(source).map_err(FrameError::Device)?;
         // The library takes one commit per device, and `metal_device` makes its own.
         let commit = |handle| {
             // SAFETY: The handle is live.
@@ -130,7 +131,7 @@ impl Denoiser {
                 // SAFETY: Takes a device type.
                 let cpu = unsafe { (api.new_device)(DEVICE_CPU) }.map(commit);
                 cpu.ok_or_else(|| {
-                    error(&api, None).unwrap_or_else(|| "it has no device".to_string())
+                    error(&api, None).unwrap_or_else(|| device_error("it has no device"))
                 })?
             }
         };
@@ -151,7 +152,7 @@ impl Denoiser {
         Ok(Arc::new(denoiser))
     }
 
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), FrameError> {
         error(&self.api, Some(self.device)).map_or(Ok(()), Err)
     }
 
@@ -162,7 +163,7 @@ impl Denoiser {
         queue: &wgpu::Queue,
         size: Size,
         pixels: NoisyPixels,
-    ) -> Result<DenoisedFrame, String> {
+    ) -> Result<DenoisedFrame, FrameError> {
         let bytes = pixels.stride * size.width as usize * size.height as usize;
         let (buffer, memory, copied) = match self.shared(device, queue, bytes)? {
             Some((buffer, memory)) => (buffer, memory, false),
@@ -183,7 +184,7 @@ impl Denoiser {
         self.check()?;
         Ok(DenoisedFrame {
             denoiser: Arc::clone(self),
-            memory: memory.ok_or("it ran out of memory")?,
+            memory: memory.ok_or_else(|| FrameError::OutOfMemory("it ran out of memory".into()))?,
             buffer,
             copied,
             size,
@@ -199,7 +200,7 @@ impl Denoiser {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bytes: usize,
-    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, String> {
+    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, FrameError> {
         use std::os::fd::IntoRawFd;
 
         if !self.shares {
@@ -212,9 +213,14 @@ impl Denoiser {
             bytes as u64,
             wgpu::BufferUsages::STORAGE,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| match error.downcast_ref() {
+            Some(&ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {
+                FrameError::OutOfMemory(error.to_string())
+            }
+            _ => device_error(error),
+        })?;
         let fd = exported.memory_fd().try_clone();
-        let fd = fd.map_err(|error| error.to_string())?.into_raw_fd();
+        let fd = fd.map_err(device_error)?.into_raw_fd();
         let size = exported.allocation_size() as usize;
         // SAFETY: The import takes the descriptor, which is of an allocation of `size` bytes.
         let memory =
@@ -229,7 +235,7 @@ impl Denoiser {
         device: &wgpu::Device,
         _: &wgpu::Queue,
         bytes: usize,
-    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, String> {
+    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, FrameError> {
         use objc2::rc::Retained;
 
         // SAFETY: The device is live and the name ends in 0.
@@ -246,7 +252,7 @@ impl Denoiser {
         let memory =
             unsafe { (self.api.new_buffer_from_metal)(self.device, Retained::as_ptr(&raw).cast()) };
         if let Err(error) = self.check() {
-            tracing::warn!(target: "lumen_gpu", error, "copying frames to denoise them");
+            tracing::warn!(target: "lumen_gpu", %error, "copying frames to denoise them");
             return Ok(None);
         }
         Ok(Some((Arc::new(buffer), memory)))
@@ -262,7 +268,7 @@ impl Denoiser {
         _: &wgpu::Device,
         _: &wgpu::Queue,
         _: usize,
-    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, String> {
+    ) -> Result<Option<(Arc<wgpu::Buffer>, Option<Handle>)>, FrameError> {
         Ok(None)
     }
 }
@@ -325,7 +331,7 @@ impl DenoisedFrame {
         queue: &wgpu::Queue,
         clean_guides: bool,
         shade: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         let api = &self.denoiser.api;
         let mut host = Vec::new();
         if self.copied {
@@ -381,7 +387,7 @@ impl DenoisedFrame {
         &self,
         slot: &mut Option<Handle>,
         make: impl FnOnce() -> Option<Handle>,
-    ) -> Result<(), String> {
+    ) -> Result<(), FrameError> {
         let api = &self.denoiser.api;
         if slot.is_none() {
             *slot = make();
@@ -391,7 +397,7 @@ impl DenoisedFrame {
             }
             self.denoiser.check()?;
         }
-        let filter = slot.ok_or("it has no filter for path traced frames")?;
+        let filter = slot.ok_or_else(|| device_error("it has no filter for path traced frames"))?;
         // SAFETY: The filter is live, and its images lie within its buffer.
         unsafe { (api.execute_filter)(filter) };
         self.denoiser.check()
@@ -423,7 +429,7 @@ impl DenoisedFrame {
         }
     }
 
-    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Vec<u8>, String> {
+    fn read(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Vec<u8>, FrameError> {
         let size = self.buffer.size();
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lumen noisy frame"),
@@ -442,14 +448,14 @@ impl DenoisedFrame {
             });
         device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| error.to_string())?;
+            .map_err(device_error)?;
         match receiver.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error.to_string()),
-            Err(error) => return Err(error.to_string()),
+            Ok(Err(error)) => return Err(device_error(error)),
+            Err(error) => return Err(device_error(error)),
         }
         let mapped = staging.slice(..).get_mapped_range();
-        Ok(mapped.map_err(|error| error.to_string())?.to_vec())
+        Ok(mapped.map_err(device_error)?.to_vec())
     }
 }
 
@@ -491,7 +497,7 @@ fn metal_device(api: &Api) -> Option<Handle> {
             (api.commit_device)(device);
         }
         if let Some(error) = error(api, device) {
-            tracing::warn!(target: "lumen_gpu", error, "denoising on the CPU");
+            tracing::warn!(target: "lumen_gpu", %error, "denoising on the CPU");
             if let Some(device) = device {
                 (api.release_device)(device);
             }
@@ -502,16 +508,26 @@ fn metal_device(api: &Api) -> Option<Handle> {
 }
 
 /// Takes the last error of `device`, or of the library when there is none.
-fn error(api: &Api, device: Option<Handle>) -> Option<String> {
+fn error(api: &Api, device: Option<Handle>) -> Option<FrameError> {
     let mut message = null();
     // SAFETY: The device is live, and the message is read before the next call can replace it.
     unsafe {
         let code = (api.device_error)(device, &mut message);
-        (code != 0).then(|| match message.is_null() {
-            true => format!("error {code}"),
-            false => CStr::from_ptr(message).to_string_lossy().into_owned(),
+        (code != 0).then(|| {
+            let details = match message.is_null() {
+                true => format!("error {code}"),
+                false => CStr::from_ptr(message).to_string_lossy().into_owned(),
+            };
+            match code {
+                ERROR_OUT_OF_MEMORY => FrameError::OutOfMemory(details),
+                _ => FrameError::Device(details),
+            }
         })
     }
+}
+
+fn device_error(error: impl ToString) -> FrameError {
+    FrameError::Device(error.to_string())
 }
 
 /// The Vulkan id of `device`'s GPU, which the library knows its GPUs by.
