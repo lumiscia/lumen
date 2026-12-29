@@ -81,6 +81,7 @@ fn renders_and_their_events_match_the_schema() {
         cost_micros: 0,
         output_bytes: None,
         duration_ms: None,
+        diagnostics: Vec::new(),
     };
     assert_valid("Render", &render);
     assert_valid(
@@ -92,6 +93,12 @@ fn renders_and_their_events_match_the_schema() {
             error: None,
             output_bytes: Some(10),
             duration_ms: Some(20),
+            diagnostics: vec![json!({
+                "severity": "warning",
+                "code": "font.fallback",
+                "path": "/nodes/0",
+                "message": "message",
+            })],
             ..render
         },
     );
@@ -247,6 +254,7 @@ fn webhooks_match_the_schema() {
         cost_micros: 1200,
         output_bytes: Some(10),
         duration_ms: Some(20),
+        diagnostics: Vec::new(),
     };
     assert_valid(
         "RenderWebhook",

@@ -1,12 +1,13 @@
 import type {
   CheckReport,
   CompositionSource,
+  Diagnostic,
   FrameRange,
   QualityPreset,
   RenderConfig,
 } from "@lumiscia/lumen-types";
 
-export type { CheckReport, CompositionSource, FrameRange, QualityPreset, RenderConfig };
+export type { CheckReport, CompositionSource, Diagnostic, FrameRange, QualityPreset, RenderConfig };
 
 export interface CommandOptions {
   /** Directory media sources must stay inside. Defaults to the current directory. */
@@ -77,4 +78,9 @@ export interface OutputResult {
    * video, an image or a contact sheet, and one name per frame for a `%d` sequence.
    */
   readonly files: string[];
+  /**
+   * What `lumen` warned of, such as `font.fallback` for a font it didn't find. A `render()` lists
+   * what the document and the render warn of, and a `preview()` only what its render does.
+   */
+  readonly diagnostics: readonly Diagnostic[];
 }

@@ -8,7 +8,7 @@ use std::hash::Hash;
 use foldhash::HashMap;
 use glam::{Mat3, Mat4};
 
-use crate::{Blending, MAX_SCENE_NODES, Maps, Object, normal_matrix};
+use crate::{Blending, MAX_SCENE_NODES, Maps, Object, RasterMaps, normal_matrix};
 
 /// What objects drawn together share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,8 +24,11 @@ pub struct DrawKey<M, T> {
     pub texture: Option<T>,
     pub nearest: bool,
     pub maps: Maps<T>,
+    pub raster_maps: RasterMaps<T>,
     /// Drawn by a program with the sheen's shading, which other surfaces skip.
     pub sheen: bool,
+    /// The surface shader whose programs draw the objects, as [`crate::Surface::shader`] names it.
+    pub shader: Option<u32>,
 }
 
 impl<M: Copy, T: Copy> DrawKey<M, T> {
@@ -41,7 +44,9 @@ impl<M: Copy, T: Copy> DrawKey<M, T> {
             texture: object.surface.texture,
             nearest: object.surface.nearest,
             maps: object.surface.maps,
+            raster_maps: object.surface.raster_maps,
             sheen: object.surface.has_sheen(),
+            shader: object.surface.shader,
         }
     }
 }
@@ -216,6 +221,7 @@ mod tests {
             part: None,
             instanced: None,
             matte: None,
+            copy: None,
         }
     }
 

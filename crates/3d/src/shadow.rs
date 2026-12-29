@@ -1,5 +1,5 @@
-//! Shadow maps: the views shadow-casting lights see their casters from, one for a directional or
-//! spot light and six for a point light, each a square tile of one depth atlas.
+//! Shadow maps: the views shadow-casting lights see their casters from, one for a directional,
+//! spot or rectangular light and six for a point light, each a square tile of one depth atlas.
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
@@ -24,10 +24,11 @@ pub fn atlas_side(scale: f64) -> u32 {
 }
 /// The widest a shadow edge blurs, in texels of its map, which a point light's faces overlap by.
 pub const MAX_FILTER_TEXELS: f32 = 16.0;
-/// The widest a spot light's shadow map reaches, in radians. Its cone past this is unshadowed.
+/// The widest a spot light's shadow map reaches, in radians, and a rectangular light's. Its cone
+/// past this is unshadowed.
 const MAX_SPOT_FOV: f32 = 170.0 * std::f32::consts::PI / 180.0;
-/// Steps per doubling that a directional view's width rounds up to, so the width only changes
-/// when the view it fits grows or shrinks past a step.
+/// Steps per doubling that a directional view's width, and a rect light's, rounds up to, so the
+/// width only changes when the view it fits grows or shrinks past a step.
 const WIDTH_STEPS: f32 = 8.0;
 
 /// One view a light casts shadows from.
@@ -165,7 +166,7 @@ impl ShadowAtlas {
 
 fn view_count(kind: LightKind) -> u32 {
     match kind {
-        LightKind::Directional | LightKind::Spot => 1,
+        LightKind::Directional | LightKind::Spot | LightKind::Rect => 1,
         LightKind::Point => 6,
         LightKind::Ambient => 0,
     }
@@ -216,6 +217,24 @@ fn views_of(
         LightKind::Spot => {
             let cone = 2.0 * light.cos_outer.clamp(-1.0, 1.0).acos();
             let fov = cone.clamp(1f32.to_radians(), MAX_SPOT_FOV);
+            vec![view(light.direction, fov)]
+        }
+        // From its centre, as wide as what it lights needs, as far as a spot's widest. What it
+        // lights lies within the points' hull, so one at or behind its face needs the widest.
+        // The view's width rounds up to steps as a directional view's does, so its texels hold
+        // still while the camera moves within a step.
+        LightKind::Rect => {
+            let widest = points.iter().try_fold(0.0f32, |widest, point| {
+                let to = *point - light.position;
+                let along = to.dot(light.direction);
+                (along > 0.0).then(|| {
+                    widest.max(to.reject_from_normalized(light.direction).length() / along)
+                })
+            });
+            let fov = widest.map_or(MAX_SPOT_FOV, |widest| {
+                let stepped = (widest.max(1e-3).log2() * WIDTH_STEPS).ceil() / WIDTH_STEPS;
+                (2.0 * stepped.exp2().atan()).clamp(1f32.to_radians(), MAX_SPOT_FOV)
+            });
             vec![view(light.direction, fov)]
         }
         LightKind::Point => {
@@ -736,10 +755,11 @@ mod tests {
     }
 
     #[test]
-    fn a_directional_views_texels_stay_on_the_scene_while_the_camera_moves() {
+    fn directional_and_rect_views_texels_stay_on_the_scene_while_the_camera_moves() {
         let sun = aimed(LightKind::Directional, Vec3::new(2.0, 5.0, 3.0));
+        let rect = aimed(LightKind::Rect, Vec3::new(0.0, 5.0, 0.5));
         let marks = [Vec3::new(0.3, 0.0, -0.7), Vec3::new(-1.1, 0.5, 0.2)];
-        let mut first = None;
+        let mut first = [None; 2];
         for step in 0..12 {
             let camera = Camera {
                 world: crate::look_at(
@@ -748,18 +768,29 @@ mod tests {
                 ),
                 ..Camera::default()
             };
-            let atlas = ShadowAtlas::plan(&[sun], &[], &camera, 16.0 / 9.0, scene(), scene(), 8192)
-                .unwrap();
-            let view = atlas.views[0];
-            let fractions = marks.map(|mark| texel_of(&view, atlas.tile, mark).truncate().fract());
-            let (texel, start) = *first.get_or_insert((view.texel, fractions));
-            assert_eq!(view.texel, texel, "step {step}");
-            for (now, then) in fractions.iter().zip(start) {
-                let moved = (*now - then).abs();
-                assert!(
-                    moved.min(1.0 - moved).max_element() < 2e-3,
-                    "step {step}: {now} from {then}"
-                );
+            let atlas = ShadowAtlas::plan(
+                &[sun, rect],
+                &[],
+                &camera,
+                16.0 / 9.0,
+                scene(),
+                scene(),
+                8192,
+            )
+            .unwrap();
+            for (view, first) in atlas.views.iter().zip(&mut first) {
+                let fractions =
+                    marks.map(|mark| texel_of(view, atlas.tile, mark).truncate().fract());
+                let (texel, start) = *first.get_or_insert((view.texel, fractions));
+                // A perspective view's texel is at its far end, which follows the camera.
+                assert!(view.perspective || view.texel == texel, "step {step}");
+                for (now, then) in fractions.iter().zip(start) {
+                    let moved = (*now - then).abs();
+                    assert!(
+                        moved.min(1.0 - moved).max_element() < 2e-3,
+                        "step {step}: {now} from {then}"
+                    );
+                }
             }
         }
     }

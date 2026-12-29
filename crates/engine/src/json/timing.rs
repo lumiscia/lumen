@@ -134,6 +134,7 @@ pub(crate) fn frame_dependent_read(part: &ExprNode) -> Option<String> {
         ExprNode::Builtin(
             builtin @ (BuiltinFn::InstanceData
             | BuiltinFn::TextWidth
+            | BuiltinFn::AudioLevel
             | BuiltinFn::TextHeight
             | BuiltinFn::Progress
             | BuiltinFn::Tween),

@@ -10,7 +10,10 @@ use super::{
     CachedShader, ComputeProgram, FrameCx, Raster, RenderProgram, ShaderKey, ShaderParts,
     dispatch_for, gpu_error,
 };
-use crate::{gpu::color::WORKING_COLOR_FORMAT as WORKING, node::NodeId};
+use crate::{
+    gpu::color::WORKING_COLOR_FORMAT as WORKING,
+    node::{JsonNode, NodeId, processing::wgsl_shader::WgslShader},
+};
 
 pub(super) fn copyable_texture_desc(size: Size) -> TextureDesc {
     TextureDesc {
@@ -294,7 +297,23 @@ impl FrameCx<'_> {
         shader: &CachedShader,
     ) -> crate::Result<ProgramRef> {
         let tag = self.shader_nodes.len() as u64;
-        self.shader_nodes.push((node, self.scope.id));
+        self.shader_nodes
+            .push((node, WgslShader::KIND, self.scope.id));
         super::dynamic_program(self.rec, tag, node, label, shader)
+    }
+
+    /// [`Self::render_program`] built from the surface shader `shader`'s module in place of
+    /// `program`'s own, the shader of `node` of `kind`.
+    #[cfg(feature = "3d")]
+    pub(crate) fn dynamic_render_program(
+        &mut self,
+        (node, kind): (NodeId, &'static str),
+        program: &RenderProgram,
+        shader: &crate::node::processing::wgsl_shader::SharedShader,
+        target: lumen_gpu::RenderTargetSpec,
+    ) -> crate::Result<ProgramRef> {
+        let tag = self.shader_nodes.len() as u64;
+        self.shader_nodes.push((node, kind, self.scope.id));
+        super::dynamic_render_program(self.rec, tag, (node, kind), program, shader, target)
     }
 }

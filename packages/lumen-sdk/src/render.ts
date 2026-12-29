@@ -1,6 +1,6 @@
 import type { RenderFailure } from "@lumiscia/lumen-types";
 
-import { LumenError, isRecord, withMedia } from "./errors.js";
+import { LumenError, isRecord, readDiagnostics, withMedia } from "./errors.js";
 import type { FailedRender, Render, RenderStatus } from "./types.js";
 
 const statuses: readonly RenderStatus[] = [
@@ -62,7 +62,12 @@ export function parseRender(job: unknown, baseUrl: URL, extra: { cached?: boolea
           "Lumen API returned a succeeded render without an output URL.",
         );
       }
-      return { ...fields, status: job.status, url: resolveUrl(job.url, baseUrl) };
+      return {
+        ...fields,
+        status: job.status,
+        url: resolveUrl(job.url, baseUrl),
+        diagnostics: readDiagnostics(job.diagnostics),
+      };
     case "failed":
     case "cancelled":
       return {

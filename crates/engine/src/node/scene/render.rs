@@ -14,24 +14,35 @@ use lumen_gpu::{
     TexRef, TextureDomain, wgpu,
 };
 
-use super::collect::{Collected, CopySource, GpuMesh, linear_color};
-use super::{Light3d, Render3d, Render3dOutput, Render3dOutputDelegate};
+use super::collect::{Collected, CopySource, GpuMesh, SurfaceShader, linear_color};
+use super::{Light3d, Material3d, Render3d, Render3dOutput, Render3dOutputDelegate};
 use crate::error::{LumenError, RenderError};
 use crate::gpu::frame_graph::{
-    ComputeProgram, FrameCx, Programs, Raster, RecordNode, RenderProgram,
+    ComputeProgram, FrameCx, Programs, Raster, RecordNode, RenderProgram, dispatch_for,
 };
-use crate::node::OutputPort;
 use crate::node::{Deferred, DelegateEvalContext, DelegateEvaluable, required_input};
+use crate::node::{JsonNode, Node, NodeId, NodeKind, OutputPort};
 use std::borrow::Cow;
 
-pub(crate) const SHADER: &str = wgsl!(angle, color, "scene.wgsl");
-const RESOLVE_SHADER: &str = wgsl!(color, "resolve.wgsl");
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod path;
+
+pub(crate) const SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl");
+#[cfg(not(target_arch = "wasm32"))]
+const POSE_SHADER: &str = wgsl!(angle, color, "tone.wgsl", "scene.wgsl", "pose.wgsl");
+const RESOLVE_SHADER: &str = wgsl!(color, "tone.wgsl", "resolve.wgsl");
 const DEPTH_SHADER: &str = wgsl!("depth.wgsl");
+const OCCLUSION_SHADER: &str = wgsl!("occlusion.wgsl");
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// What the views through the lens are summed in, so that adding many loses no precision.
 const SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// What the one channel of how bright the views' light is spread is summed in.
+const BRIGHT_SUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// The most views `render_3d` draws through a lens.
 const MAX_DOF_SAMPLES: u32 = 64;
+/// `TONE_LIGHT` in `tone.wgsl`: the tone mapping views through a lens are drawn with, which keeps
+/// their exposed light for the resolve to tone map.
+const TONE_LIGHT: u32 = 4;
 
 const VERTEX_FRAGMENT: wgpu::ShaderStages =
     wgpu::ShaderStages::VERTEX.union(wgpu::ShaderStages::FRAGMENT);
@@ -75,6 +86,8 @@ const LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::staged(33, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
     LayoutEntry::staged(34, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
     LayoutEntry::staged(35, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(38, wgpu::ShaderStages::FRAGMENT, LayoutKind::Storage),
+    LayoutEntry::staged(39, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
 ];
 /// What drawing depth or normals binds: the vertices, what cuts out masked and blended surfaces,
 /// and the normal map.
@@ -131,6 +144,18 @@ const SHADED_DATA_LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::staged(30, wgpu::ShaderStages::VERTEX, LayoutKind::Storage),
     LayoutEntry::staged(31, wgpu::ShaderStages::FRAGMENT, LayoutKind::Storage),
 ];
+/// What finding and filtering the ambient occlusion binds: the normals, the params, the output,
+/// the depths, and, for the filter, what it filters.
+const OCCLUSION_LAYOUT: &[LayoutEntry] = &[
+    LayoutEntry::compute(0, LayoutKind::Texture),
+    LayoutEntry::compute(1, LayoutKind::Uniform),
+    LayoutEntry::compute(
+        2,
+        LayoutKind::StorageTexture(crate::gpu::WORKING_COLOR_FORMAT),
+    ),
+    LayoutEntry::compute(3, LayoutKind::DepthTexture),
+    LayoutEntry::compute(4, LayoutKind::Texture),
+];
 /// What resolving the mattes binds: the first matte target, the params, the output and the second
 /// target.
 const MATTE_LAYOUT: &[LayoutEntry] = &[
@@ -142,8 +167,8 @@ const MATTE_LAYOUT: &[LayoutEntry] = &[
     ),
     LayoutEntry::compute(3, LayoutKind::Texture),
 ];
-/// What adding a view through the lens to the sums binds: the view's colour or first matte target,
-/// the params, its second matte target, the sum before it and the sum written.
+/// What adding a view through the lens to the sums of its mattes binds: its first matte target, the
+/// params, its second matte target, the sum before it and the sum written.
 const LENS_ADD_LAYOUT: &[LayoutEntry] = &[
     LayoutEntry::compute(0, LayoutKind::Texture),
     LayoutEntry::compute(1, LayoutKind::Uniform),
@@ -162,6 +187,37 @@ const LENS_LAST_LAYOUT: &[LayoutEntry] = &[
     ),
     LayoutEntry::compute(3, LayoutKind::Texture),
     LayoutEntry::compute(4, LayoutKind::UnfilterableTexture),
+];
+/// What adding a view through the lens to the sums of its colour binds: its light, the params, the
+/// sum of the light before it and the sum written, its displayed colour and the target holding
+/// how much that covers, and the same two sums of the displayed colour and of how bright the
+/// light is spread.
+const LENS_COLOR_ADD_LAYOUT: &[LayoutEntry] = &[
+    LayoutEntry::compute(0, LayoutKind::Texture),
+    LayoutEntry::compute(1, LayoutKind::Uniform),
+    LayoutEntry::compute(4, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(5, LayoutKind::StorageTexture(SUM_FORMAT)),
+    LayoutEntry::compute(6, LayoutKind::Texture),
+    LayoutEntry::compute(7, LayoutKind::Texture),
+    LayoutEntry::compute(8, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(9, LayoutKind::StorageTexture(SUM_FORMAT)),
+    LayoutEntry::compute(10, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(11, LayoutKind::StorageTexture(BRIGHT_SUM_FORMAT)),
+];
+/// What adding the last view's colour binds: the add's bindings, but for the output in place of
+/// the sums written.
+const LENS_COLOR_LAST_LAYOUT: &[LayoutEntry] = &[
+    LayoutEntry::compute(0, LayoutKind::Texture),
+    LayoutEntry::compute(1, LayoutKind::Uniform),
+    LayoutEntry::compute(
+        2,
+        LayoutKind::StorageTexture(crate::gpu::WORKING_COLOR_FORMAT),
+    ),
+    LayoutEntry::compute(4, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(6, LayoutKind::Texture),
+    LayoutEntry::compute(7, LayoutKind::Texture),
+    LayoutEntry::compute(8, LayoutKind::UnfilterableTexture),
+    LayoutEntry::compute(10, LayoutKind::UnfilterableTexture),
 ];
 /// What drawing the environment behind the scene binds.
 const BACKGROUND_LAYOUT: &[LayoutEntry] = &[
@@ -198,63 +254,44 @@ const SCENE_3D: RenderProgram = RenderProgram {
     fragment: "fs_main",
     layout: LAYOUT,
 };
-const SCENE_3D_MASKED: RenderProgram = RenderProgram {
-    label: "scene-3d-masked",
-    fragment: "fs_masked",
-    ..SCENE_3D
-};
-/// The lit scene with up to three mattes in a second target, and with four in a third as well.
-const SCENE_3D_MATTE: RenderProgram = RenderProgram {
-    label: "scene-3d-matte",
-    fragment: "fs_matte",
-    ..SCENE_3D
-};
-const SCENE_3D_MATTES: RenderProgram = RenderProgram {
-    label: "scene-3d-mattes",
-    fragment: "fs_mattes",
-    ..SCENE_3D
-};
-const SCENE_3D_MASKED_MATTE: RenderProgram = RenderProgram {
-    label: "scene-3d-masked-matte",
-    fragment: "fs_masked_matte",
-    ..SCENE_3D
-};
-const SCENE_3D_MASKED_MATTES: RenderProgram = RenderProgram {
-    label: "scene-3d-masked-mattes",
-    fragment: "fs_masked_mattes",
-    ..SCENE_3D
-};
-/// The lit programs above for surfaces with a sheen, which only they pay for.
-const SCENE_3D_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-sheen",
-    fragment: "fs_sheen",
-    ..SCENE_3D
-};
-const SCENE_3D_MASKED_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-masked-sheen",
-    fragment: "fs_masked_sheen",
-    ..SCENE_3D
-};
-const SCENE_3D_MATTE_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-matte-sheen",
-    fragment: "fs_matte_sheen",
-    ..SCENE_3D
-};
-const SCENE_3D_MATTES_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-mattes-sheen",
-    fragment: "fs_mattes_sheen",
-    ..SCENE_3D
-};
-const SCENE_3D_MASKED_MATTE_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-masked-matte-sheen",
-    fragment: "fs_masked_matte_sheen",
-    ..SCENE_3D
-};
-const SCENE_3D_MASKED_MATTES_SHEEN: RenderProgram = RenderProgram {
-    label: "scene-3d-masked-mattes-sheen",
-    fragment: "fs_masked_mattes_sheen",
-    ..SCENE_3D
-};
+/// The lit scene's programs by what they draw beside the colour, as [`lit_programs`] picks
+/// them: nothing, up to three mattes in a second target, four with a third as well, or, for a view
+/// through a lens of a scene with colours already displayed, those split from its light. Each is
+/// drawn plain, masked, with a sheen, which only surfaces with one pay for, and both.
+static LIT: [[RenderProgram; 4]; 4] = [
+    [
+        SCENE_3D,
+        lit("scene-3d-masked", "fs_masked"),
+        lit("scene-3d-sheen", "fs_sheen"),
+        lit("scene-3d-masked-sheen", "fs_masked_sheen"),
+    ],
+    [
+        lit("scene-3d-matte", "fs_matte"),
+        lit("scene-3d-masked-matte", "fs_masked_matte"),
+        lit("scene-3d-matte-sheen", "fs_matte_sheen"),
+        lit("scene-3d-masked-matte-sheen", "fs_masked_matte_sheen"),
+    ],
+    [
+        lit("scene-3d-mattes", "fs_mattes"),
+        lit("scene-3d-masked-mattes", "fs_masked_mattes"),
+        lit("scene-3d-mattes-sheen", "fs_mattes_sheen"),
+        lit("scene-3d-masked-mattes-sheen", "fs_masked_mattes_sheen"),
+    ],
+    [
+        lit("scene-3d-split", "fs_split"),
+        lit("scene-3d-masked-split", "fs_masked_split"),
+        lit("scene-3d-split-sheen", "fs_split_sheen"),
+        lit("scene-3d-masked-split-sheen", "fs_masked_split_sheen"),
+    ],
+];
+
+const fn lit(label: &'static str, fragment: &'static str) -> RenderProgram {
+    RenderProgram {
+        label,
+        fragment,
+        ..SCENE_3D
+    }
+}
 const SCENE_3D_SHADOW: RenderProgram = RenderProgram {
     label: "scene-3d-shadow",
     shader: SHADER,
@@ -268,6 +305,11 @@ const SCENE_3D_BACKGROUND: RenderProgram = RenderProgram {
     vertex: "vs_background",
     fragment: "fs_background",
     layout: BACKGROUND_LAYOUT,
+};
+const SCENE_3D_BACKGROUND_SPLIT: RenderProgram = RenderProgram {
+    label: "scene-3d-background-split",
+    fragment: "fs_background_split",
+    ..SCENE_3D_BACKGROUND
 };
 const SCENE_3D_DEPTH: RenderProgram = RenderProgram {
     label: "scene-3d-depth",
@@ -295,8 +337,129 @@ const SCENE_3D_ALBEDO: RenderProgram = RenderProgram {
     fragment: "fs_albedo",
     ..SCENE_3D_LIGHT
 };
+
+/// What a surface shader's programs bind beside their namesakes': the frame's `lumen` globals
+/// and the material's uniforms.
+const SURFACE_BINDINGS: [LayoutEntry; 2] = [
+    LayoutEntry::staged(36, wgpu::ShaderStages::FRAGMENT, LayoutKind::Uniform),
+    LayoutEntry::staged(37, wgpu::ShaderStages::FRAGMENT, LayoutKind::Uniform),
+];
+/// The maps a surface shader's data and shadow programs read beyond their namesakes', since the
+/// shader may read any of the surface: metalness and roughness, normals, glow and the raster
+/// metalness in the occlusion slot.
+const SURFACE_MAPS: [LayoutEntry; 6] = [
+    LayoutEntry::staged(11, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(13, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(14, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(16, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(18, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+    LayoutEntry::staged(19, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+];
+/// What a surface shader's shadow program reads beyond the maps: the globals, for the render's
+/// camera, and the normal map.
+const SURFACE_SHADOW_EXTRA: [LayoutEntry; 3] = [
+    LayoutEntry::staged(0, VERTEX_FRAGMENT, LayoutKind::Uniform),
+    LayoutEntry::staged(12, wgpu::ShaderStages::FRAGMENT, LayoutKind::Texture),
+    LayoutEntry::staged(17, wgpu::ShaderStages::FRAGMENT, LayoutKind::Sampler),
+];
+
+/// `parts` joined into one layout of `N` entries.
+const fn joined<const N: usize>(parts: &[&[LayoutEntry]]) -> [LayoutEntry; N] {
+    let mut out = [SURFACE_BINDINGS[0]; N];
+    let (mut part, mut at) = (0, 0);
+    while part < parts.len() {
+        let mut entry = 0;
+        while entry < parts[part].len() {
+            out[at] = parts[part][entry];
+            (entry, at) = (entry + 1, at + 1);
+        }
+        part += 1;
+    }
+    assert!(at == N, "the parts fill the layout");
+    out
+}
+
+const SURFACE_LAYOUT: [LayoutEntry; LAYOUT.len() + 2] = joined(&[LAYOUT, &SURFACE_BINDINGS]);
+const SURFACE_DATA_LAYOUT: [LayoutEntry; DATA_LAYOUT.len() + 8] =
+    joined(&[DATA_LAYOUT, &SURFACE_MAPS, &SURFACE_BINDINGS]);
+const SURFACE_SHADED_DATA_LAYOUT: [LayoutEntry; SHADED_DATA_LAYOUT.len() + 2] =
+    joined(&[SHADED_DATA_LAYOUT, &SURFACE_BINDINGS]);
+const SURFACE_SHADOW_LAYOUT: [LayoutEntry; SHADOW_LAYOUT.len() + 11] = joined(&[
+    SHADOW_LAYOUT,
+    &SURFACE_SHADOW_EXTRA,
+    &SURFACE_MAPS,
+    &SURFACE_BINDINGS,
+]);
+
+/// The programs drawing surfaces with a surface shader, each its namesake in [`LIT`] with the
+/// shader run on the surface, by the same rows, plain and masked. Each shader builds them from its
+/// own module, so they name no source.
+static SURFACE_LIT: [[RenderProgram; 2]; 4] = [
+    [
+        surface("scene-3d-surface", "fs_surface"),
+        surface("scene-3d-surface-masked", "fs_surface_masked"),
+    ],
+    [
+        surface("scene-3d-surface-matte", "fs_surface_matte"),
+        surface("scene-3d-surface-masked-matte", "fs_surface_masked_matte"),
+    ],
+    [
+        surface("scene-3d-surface-mattes", "fs_surface_mattes"),
+        surface("scene-3d-surface-masked-mattes", "fs_surface_masked_mattes"),
+    ],
+    [
+        surface("scene-3d-surface-split", "fs_surface_split"),
+        surface("scene-3d-surface-masked-split", "fs_surface_masked_split"),
+    ],
+];
+const SURFACE_SHADOW: RenderProgram = RenderProgram {
+    vertex: "vs_surface_shadow",
+    layout: &SURFACE_SHADOW_LAYOUT,
+    ..surface("scene-3d-surface-shadow", "fs_surface_shadow")
+};
+const SURFACE_DEPTH: RenderProgram = RenderProgram {
+    layout: &SURFACE_DATA_LAYOUT,
+    ..surface("scene-3d-surface-depth", "fs_surface_depth")
+};
+const SURFACE_NORMAL: RenderProgram = RenderProgram {
+    layout: &SURFACE_DATA_LAYOUT,
+    ..surface("scene-3d-surface-normal", "fs_surface_normal")
+};
+const SURFACE_LIGHT: RenderProgram = RenderProgram {
+    layout: &SURFACE_SHADED_DATA_LAYOUT,
+    ..surface("scene-3d-surface-light", "fs_surface_light")
+};
+const SURFACE_ALBEDO: RenderProgram = RenderProgram {
+    layout: &SURFACE_SHADED_DATA_LAYOUT,
+    ..surface("scene-3d-surface-albedo", "fs_surface_albedo")
+};
+
+const fn surface(label: &'static str, fragment: &'static str) -> RenderProgram {
+    RenderProgram {
+        label,
+        shader: "",
+        vertex: "vs_surface",
+        fragment,
+        layout: &SURFACE_LAYOUT,
+    }
+}
+
 const SCENE_3D_DEPTH_STORE: ComputeProgram =
     ComputeProgram::spatial("scene-3d-depth-store", DEPTH_SHADER);
+const SCENE_3D_OCCLUSION: [ComputeProgram; 2] = [
+    ComputeProgram {
+        label: "scene-3d-occlusion",
+        shader: OCCLUSION_SHADER,
+        entry: "cs_occlusion",
+        layout: OCCLUSION_LAYOUT,
+    },
+    ComputeProgram {
+        label: "scene-3d-occlusion-filter",
+        shader: OCCLUSION_SHADER,
+        entry: "cs_filter",
+        layout: OCCLUSION_LAYOUT,
+    },
+];
 const SCENE_3D_RESOLVE: ComputeProgram = ComputeProgram {
     entry: "cs_color",
     ..ComputeProgram::spatial("scene-3d-resolve", RESOLVE_SHADER)
@@ -314,25 +477,27 @@ const LENS_COLOR: [ComputeProgram; 2] = [
         label: "scene-3d-lens-color-add",
         shader: RESOLVE_SHADER,
         entry: "cs_color_add",
-        layout: LENS_ADD_LAYOUT,
+        layout: LENS_COLOR_ADD_LAYOUT,
     },
     ComputeProgram {
         label: "scene-3d-lens-color-last",
         shader: RESOLVE_SHADER,
         entry: "cs_color_last",
-        layout: LENS_LAST_LAYOUT,
+        layout: LENS_COLOR_LAST_LAYOUT,
     },
 ];
 const LENS_MATTE: [ComputeProgram; 2] = [
     ComputeProgram {
         label: "scene-3d-lens-matte-add",
+        shader: RESOLVE_SHADER,
         entry: "cs_matte_add",
-        ..LENS_COLOR[0]
+        layout: LENS_ADD_LAYOUT,
     },
     ComputeProgram {
         label: "scene-3d-lens-matte-last",
+        shader: RESOLVE_SHADER,
         entry: "cs_matte_last",
-        ..LENS_COLOR[1]
+        layout: LENS_LAST_LAYOUT,
     },
 ];
 
@@ -367,9 +532,14 @@ pub(crate) const FLAG_PART: u32 = 65536;
 pub(crate) const FLAG_PROJECTED: u32 = 131072;
 pub(crate) const FLAG_SHEEN_COLOR_MAP: u32 = 262144;
 pub(crate) const FLAG_SHEEN_ROUGHNESS_MAP: u32 = 524288;
+/// The object has a material_3d's roughness, metallic or normal map.
+pub(crate) const FLAG_ROUGHNESS_RASTER: u32 = 1048576;
+pub(crate) const FLAG_METALLIC_RASTER: u32 = 2097152;
+pub(crate) const FLAG_NORMAL_RASTER: u32 = 4194304;
 pub(crate) const LIGHT_DIRECTIONAL: u32 = 0;
 pub(crate) const LIGHT_POINT: u32 = 1;
 pub(crate) const LIGHT_SPOT: u32 = 2;
+pub(crate) const LIGHT_RECT: u32 = 3;
 
 /// Keep in sync with `Globals` in `scene.wgsl`.
 #[repr(C)]
@@ -388,11 +558,80 @@ pub(crate) struct GpuGlobals {
     pub(crate) tone_mapping: u32,
     pub(crate) exposure: f32,
     pub(crate) supersample: u32,
-    _pad: u32,
+    /// Rect lights, which follow the others in the light table.
+    pub(crate) rect_lights: u32,
     pub(crate) camera_right: [f32; 3],
     pub(crate) depth_near: f32,
     pub(crate) camera_up: [f32; 3],
     pub(crate) depth_far: f32,
+}
+
+/// The `lumen` globals a surface shader reads.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
+#[shader_layout(wgsl = "SurfaceGlobals", source = super::surface_shader::SURFACE_PRELUDE)]
+struct SurfaceGlobals {
+    time: f32,
+    frame: u32,
+    resolution: [f32; 2],
+}
+
+/// What runs drawn with a surface shader bind beside the scene shader's: the frame's `lumen`
+/// globals and each of the scene's surface shaders' uniforms.
+struct SurfaceDraws<'a> {
+    shaders: &'a [SurfaceShader],
+    lumen: Option<Res>,
+    uniforms: Vec<Res>,
+}
+
+impl<'a> SurfaceDraws<'a> {
+    /// The bindings of `shaders` for a render of `size`, which a scene without any doesn't
+    /// upload.
+    fn new(cx: &mut FrameCx<'_>, shaders: &'a [SurfaceShader], size: Size) -> Self {
+        let lumen = (!shaders.is_empty()).then(|| {
+            let expr = cx.expr();
+            let globals = SurfaceGlobals {
+                time: expr.time_seconds() as f32,
+                frame: expr.frame as u32,
+                resolution: [size.width as f32, size.height as f32],
+            };
+            cx.rec.uniform(&globals)
+        });
+        let uniforms = shaders
+            .iter()
+            .map(|shader| cx.rec.uniform_bytes(&shader.uniforms))
+            .collect();
+        Self {
+            shaders,
+            lumen,
+            uniforms,
+        }
+    }
+
+    /// `program` built from surface shader `index`'s module.
+    fn program(
+        &self,
+        cx: &mut FrameCx<'_>,
+        index: u32,
+        program: &RenderProgram,
+        target: RenderTargetSpec,
+    ) -> crate::Result<lumen_gpu::ProgramRef> {
+        let shader = &self.shaders[index as usize];
+        cx.dynamic_render_program(
+            (shader.material, Material3d::KIND),
+            program,
+            &shader.shader,
+            target,
+        )
+    }
+
+    /// What a run drawn with surface shader `index` binds beside the rest.
+    fn bindings(&self, index: u32) -> [(u32, Res); 2] {
+        [
+            (36, self.lumen.expect("a scene with surface shaders")),
+            (37, self.uniforms[index as usize]),
+        ]
+    }
 }
 
 /// Keep in sync with `Environment` in `scene.wgsl`.
@@ -406,7 +645,11 @@ pub(crate) struct GpuEnvironment {
     pub(crate) roughest: f32,
     pub(crate) background_blur: f32,
     pub(crate) map: u32,
-    _pad: [u32; 3],
+    pub(crate) tone_mapping: u32,
+    pub(crate) occlusion: u32,
+    _pad: u32,
+    pub(crate) occlusion_view: [[f32; 4]; 4],
+    pub(crate) occlusion_back: [f32; 4],
 }
 
 /// Keep in sync with `Light` in `scene.wgsl`.
@@ -425,6 +668,11 @@ pub(crate) struct GpuLight {
     pub(crate) shadow: i32,
     pub(crate) shadow_softness: f32,
     pub(crate) shadow_distance: f32,
+    /// A rect light's [`lumen_3d::Light::half_sides`].
+    pub(crate) half_width: [f32; 3],
+    _pad0: f32,
+    pub(crate) half_height: [f32; 3],
+    _pad1: f32,
 }
 
 /// Keep in sync with `ShadowView` in `scene.wgsl`.
@@ -477,7 +725,9 @@ pub(crate) struct GpuObject {
     pub(crate) matte: u32,
     /// The object's row of the projector table, with [`FLAG_PROJECTED`]; 0 otherwise.
     pub(crate) projector: u32,
-    _pad: [u32; 3],
+    /// The index of the copy the object is, or [`COPY_FROM_LIST`] for its instances' own.
+    pub(crate) copy: u32,
+    _pad: [u32; 2],
     /// [`Object::part`]'s edges, or the whole quad's.
     pub(crate) part: [f32; 4],
     /// The sheen's colour, then its roughness.
@@ -529,6 +779,8 @@ pub(crate) struct GpuRun {
 
 pub(crate) const NO_INSTANCES: u32 = u32::MAX;
 pub(crate) const NO_MATTE: u32 = u32::MAX;
+/// An object whose copies are drawn from a list, which gives each its index.
+const COPY_FROM_LIST: u32 = u32::MAX;
 
 /// One copy's row of an instance buffer, 64 bytes; keep in sync with `Instance` in `scene.wgsl`.
 #[repr(C)]
@@ -538,8 +790,10 @@ pub(crate) struct GpuInstance {
     /// The rows of the copy's placement, which is affine.
     pub(crate) rows: [[f32; 4]; 3],
     /// The linear colour that multiplies the copy's base colour and emissive light; white leaves
-    /// them as they are. The shader ignores its alpha.
-    pub(crate) tint: [f32; 4],
+    /// them as they are.
+    pub(crate) tint: [f32; 3],
+    /// The copy's index among those its `instance_3d` places, or a particle's slot.
+    pub(crate) copy: u32,
 }
 
 /// The rows of `placements`' instance buffer.
@@ -550,10 +804,10 @@ fn gpu_instances(placements: &super::collect::Placements) -> Vec<GpuInstance> {
         .enumerate()
         .map(|(index, placement)| {
             let rows = placement.transpose();
-            let [r, g, b] = placements.tint(index);
             GpuInstance {
                 rows: [rows.x_axis, rows.y_axis, rows.z_axis].map(Into::into),
-                tint: [r, g, b, 1.0],
+                tint: placements.tint(index),
+                copy: placements.copy(index),
             }
         })
         .collect()
@@ -568,6 +822,9 @@ struct ResolveParams {
     second: u32,
     first: u32,
     weight: f32,
+    tone_mapping: u32,
+    split: u32,
+    _pad: [u32; 2],
 }
 
 impl ResolveParams {
@@ -578,6 +835,9 @@ impl ResolveParams {
             second: u32::from(second),
             first: 1,
             weight: 1.0,
+            tone_mapping: 0,
+            split: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -591,6 +851,22 @@ struct DepthParams {
     _pad: [u32; 3],
 }
 
+/// Keep in sync with `Params` in `occlusion.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, lumen_macros::ShaderLayout)]
+#[shader_layout(wgsl = "Params", source = OCCLUSION_SHADER)]
+struct OcclusionParams {
+    clip_to_world: [[f32; 4]; 4],
+    right: [f32; 3],
+    radius: f32,
+    up: [f32; 3],
+    strength: f32,
+    back: [f32; 3],
+    orthographic: u32,
+    position: [f32; 3],
+    scale: f32,
+}
+
 fn spec(depth: DepthTest, cull: Option<wgpu::Face>) -> RenderTargetSpec {
     RenderTargetSpec {
         format: Some(COLOR_FORMAT),
@@ -601,21 +877,52 @@ fn spec(depth: DepthTest, cull: Option<wgpu::Face>) -> RenderTargetSpec {
     }
 }
 
-/// The programs drawing the lit scene and its masked surfaces with `names` mattes, those of
-/// surfaces with a sheen when `sheen` is set, and the matte targets they draw them into beside the
-/// colour: one for up to three names, two for four.
+/// The programs drawing the lit scene and its masked surfaces with `names` mattes, split for a view
+/// through a lens when `split` is set, those of surfaces with a sheen when `sheen` is set, and the
+/// targets they draw into beside the colour: one for up to three names and two for four, or, split,
+/// two for the displayed colour and one more for any mattes.
 fn lit_programs(
     names: usize,
+    split: bool,
     sheen: bool,
 ) -> (&'static RenderProgram, &'static RenderProgram, u32) {
-    match (names, sheen) {
-        (0, false) => (&SCENE_3D, &SCENE_3D_MASKED, 0),
-        (0, true) => (&SCENE_3D_SHEEN, &SCENE_3D_MASKED_SHEEN, 0),
-        (1..=3, false) => (&SCENE_3D_MATTE, &SCENE_3D_MASKED_MATTE, 1),
-        (1..=3, true) => (&SCENE_3D_MATTE_SHEEN, &SCENE_3D_MASKED_MATTE_SHEEN, 1),
-        (_, false) => (&SCENE_3D_MATTES, &SCENE_3D_MASKED_MATTES, 2),
-        (_, true) => (&SCENE_3D_MATTES_SHEEN, &SCENE_3D_MASKED_MATTES_SHEEN, 2),
+    let (row, extra_targets) = lit_row(names, split);
+    let column = 2 * usize::from(sheen);
+    (&LIT[row][column], &LIT[row][column + 1], extra_targets)
+}
+
+/// The row of [`LIT`] drawing `names` mattes, split when `split` is set, and its extra targets.
+fn lit_row(names: usize, split: bool) -> (usize, u32) {
+    match (split, names) {
+        (false, 0) => (0, 0),
+        (false, 1..=3) => (1, 1),
+        (false, _) => (2, 2),
+        (true, 0) => (3, 2),
+        (true, _) => (3, 3),
     }
+}
+
+/// Whether `scene` drawn with `params` shows colour that skips tone mapping, which a view through
+/// a lens draws apart from its light: fog, rasters shown unlit, unlit surfaces that shadows darken
+/// or that the neutral tone mapping leaves as they are, and shadow catchers.
+fn shows_displayed_color(
+    scene: &lumen_3d::Scene<GpuMesh, TexRef>,
+    params: &super::Render3dParams,
+) -> bool {
+    params.fog_density > 0.0
+        || scene.objects.iter().any(|object| {
+            let surface = &object.surface;
+            surface.shadow_catcher
+                || surface.unlit
+                    && (surface.texture.is_some()
+                        || params.tone_mapping == super::ToneMapping::Neutral
+                        || surface.unlit_shadows > 0.0 && surface.receive_shadows)
+        })
+}
+
+/// [`lit_programs`] for surfaces with a surface shader, which have no sheen.
+fn surface_lit_programs(names: usize, split: bool) -> &'static [RenderProgram; 2] {
+    &SURFACE_LIT[lit_row(names, split).0]
 }
 
 /// The background goes under what the scene drew, showing through as much as it leaves
@@ -635,14 +942,23 @@ fn background_spec() -> RenderTargetSpec {
     )
 }
 
-/// The program drawing `output`, unless it is drawn lit, as colour and mattes are.
-fn data_program(output: Render3dOutput) -> Option<&'static RenderProgram> {
+/// The background under a split view's three targets, whose alphas match.
+fn split_background_spec() -> RenderTargetSpec {
+    RenderTargetSpec {
+        extra_targets: 2,
+        ..background_spec()
+    }
+}
+
+/// The programs drawing `output`, without and with a surface shader, unless it is drawn lit, as
+/// colour and mattes are.
+fn data_program(output: Render3dOutput) -> Option<[&'static RenderProgram; 2]> {
     match output {
         Render3dOutput::Color | Render3dOutput::Matte => None,
-        Render3dOutput::Depth => Some(&SCENE_3D_DEPTH),
-        Render3dOutput::Normal => Some(&SCENE_3D_NORMAL),
-        Render3dOutput::Light => Some(&SCENE_3D_LIGHT),
-        Render3dOutput::Albedo => Some(&SCENE_3D_ALBEDO),
+        Render3dOutput::Depth => Some([&SCENE_3D_DEPTH, &SURFACE_DEPTH]),
+        Render3dOutput::Normal => Some([&SCENE_3D_NORMAL, &SURFACE_NORMAL]),
+        Render3dOutput::Light => Some([&SCENE_3D_LIGHT, &SURFACE_LIGHT]),
+        Render3dOutput::Albedo => Some([&SCENE_3D_ALBEDO, &SURFACE_ALBEDO]),
     }
 }
 
@@ -678,9 +994,11 @@ fn needs_bounds(scene: &lumen_3d::Scene<GpuMesh, TexRef>) -> bool {
 /// Direct lights as the shaders read them, with the shadow atlas they cast into.
 struct DirectLights {
     atlas: Option<ShadowAtlas>,
-    /// One per light, or one unread for none, since a storage binding can't be empty.
+    /// One per light, rect lights last, or one unread for none, since a storage binding can't be
+    /// empty.
     lights: Res,
-    count: u32,
+    /// The lights before the rect lights, and the rect lights.
+    count: [u32; 2],
 }
 
 /// Draws that replace what is behind them, whatever the object's blending: depth and normals,
@@ -786,6 +1104,16 @@ fn gpu_object(
             flags |= flag;
         }
     }
+    let rasters = &surface.raster_maps;
+    for (raster, flag) in [
+        (rasters.roughness, FLAG_ROUGHNESS_RASTER),
+        (rasters.metallic, FLAG_METALLIC_RASTER),
+        (rasters.normal, FLAG_NORMAL_RASTER),
+    ] {
+        if raster.is_some() {
+            flags |= flag;
+        }
+    }
     if object.mirrored() != camera_mirrored {
         flags |= FLAG_MIRRORED;
     }
@@ -827,7 +1155,12 @@ fn gpu_object(
         unlit_shadows: surface.unlit_shadows,
         matte: object.matte.map_or(NO_MATTE, u32::from),
         projector: projector.unwrap_or(0) as u32,
-        _pad: [0; 3],
+        copy: object.copy.unwrap_or(if object.instanced.is_some() {
+            COPY_FROM_LIST
+        } else {
+            0
+        }),
+        _pad: [0; 2],
         part: object.part.unwrap_or([0.0, 0.0, 1.0, 1.0]),
         sheen: [
             surface.sheen_color[0],
@@ -925,12 +1258,14 @@ fn sampler_descriptor(sampler: &Sampler) -> wgpu::SamplerDescriptor<'static> {
 
 /// `light`, whose shadows start at `shadow` among the shadow views, if it has any.
 fn gpu_light(light: &lumen_3d::Light, shadow: Option<u32>) -> GpuLight {
+    let [half_width, half_height] = light.half_sides();
     GpuLight {
         position: light.position.into(),
         kind: match light.kind {
             LightKind::Directional => LIGHT_DIRECTIONAL,
             LightKind::Point => LIGHT_POINT,
             LightKind::Spot => LIGHT_SPOT,
+            LightKind::Rect => LIGHT_RECT,
             LightKind::Ambient => unreachable!("ambient light is summed, not drawn"),
         },
         direction: light.direction.into(),
@@ -941,6 +1276,10 @@ fn gpu_light(light: &lumen_3d::Light, shadow: Option<u32>) -> GpuLight {
         shadow: shadow.map_or(-1, |view| view as i32),
         shadow_softness: light.shadow.map_or(0.0, |shadow| shadow.softness),
         shadow_distance: light.shadow.map_or(0.0, |shadow| shadow.distance),
+        half_width: half_width.into(),
+        _pad0: 0.0,
+        half_height: half_height.into(),
+        _pad1: 0.0,
     }
 }
 
@@ -999,6 +1338,23 @@ pub(super) fn render_error(node_id: crate::node::NodeId, details: String) -> Lum
     RenderError::evaluating::<Render3d>(node_id, details).into()
 }
 
+/// What `build` builds, with the scene shader's rect-light shading when `rect_lights`, which
+/// other scenes' programs leave out.
+fn lit_program(
+    cx: &mut FrameCx<'_>,
+    rect_lights: bool,
+    build: impl FnOnce(&mut FrameCx<'_>) -> crate::Result<lumen_gpu::ProgramRef>,
+) -> crate::Result<lumen_gpu::ProgramRef> {
+    if !rect_lights {
+        return build(cx);
+    }
+    let blend = cx.composition().blend_space();
+    cx.rec.set_overrides(blend.rect_light_overrides());
+    let built = build(cx);
+    cx.rec.set_overrides(blend.pipeline_overrides());
+    built
+}
+
 /// Whether `flag` may be on at some frame.
 fn may(flag: &Deferred<bool>) -> bool {
     !matches!(flag, Deferred::Value(false))
@@ -1016,17 +1372,41 @@ pub(crate) fn light_programs(light: &Light3d, programs: &mut Programs<'_>) -> cr
     Ok(())
 }
 
-/// Builds the programs summing the views through `camera`'s lens, when its `f_stop` may be above 0.
+/// Builds the programs summing the views through `camera`'s lens, and those drawing a view of a
+/// scene with displayed colour and no mattes, shadow catchers included, when its `f_stop` may be
+/// above 0. The views are of a scene with rect lights when `rect_lights`. Views with mattes, masked
+/// surfaces and those with a sheen build theirs when first drawn.
 pub(crate) fn lens_programs(
     camera: &super::Camera3d,
+    rect_lights: bool,
     programs: &mut Programs<'_>,
 ) -> crate::Result<()> {
-    if !matches!(camera.params.f_stop, Deferred::Value(f_stop) if f_stop <= 0.0) {
+    if lens_may_open(camera) {
         for program in LENS_COLOR.iter().chain(&LENS_MATTE) {
             programs.compute(program)?;
         }
+        let (split, _, extra_targets) = lit_programs(0, true, false);
+        let catchers = [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None]
+            .map(|cull| (replace_spec(cull), CATCHER_VARIANT));
+        let lit = VARIANTS.map(|(depth, cull)| (spec(depth, cull), 0));
+        programs.lit(rect_lights, |programs| {
+            for (target, variant) in lit.into_iter().chain(catchers) {
+                let target = RenderTargetSpec {
+                    extra_targets,
+                    ..target
+                };
+                programs.render(split, target, variant)?;
+            }
+            Ok(())
+        })?;
+        programs.render(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?;
     }
     Ok(())
+}
+
+/// Whether `camera`'s `f_stop` may be above 0, opening its lens.
+fn lens_may_open(camera: &super::Camera3d) -> bool {
+    !matches!(camera.params.f_stop, Deferred::Value(f_stop) if f_stop <= 0.0)
 }
 
 /// Builds the programs drawing a surface as a shadow catcher, facing either way or both, when
@@ -1043,7 +1423,225 @@ pub(crate) fn catcher_programs(
     Ok(())
 }
 
+/// What the scene nodes a `render_3d` draws hold that its programs depend on.
+#[derive(Default)]
+struct SceneNodes<'a> {
+    /// Materials with a surface shader.
+    shaded: Vec<&'a Material3d>,
+    /// Every material, for its shadow catcher programs.
+    materials: Vec<&'a Material3d>,
+    cameras: Vec<&'a super::Camera3d>,
+    /// Whether a light may cast shadows.
+    shadows: bool,
+    rect_lights: bool,
+}
+
+impl<'a> SceneNodes<'a> {
+    /// The nodes the scene `scene` reaches in `graph`.
+    fn of(graph: &'a crate::graph::Graph, scene: NodeId) -> Self {
+        let mut nodes = Self::default();
+        let mut reached = std::collections::HashSet::new();
+        let mut pending = vec![scene];
+        while let Some(id) = pending.pop() {
+            let Some(node) = graph.nodes.get(&id).filter(|_| reached.insert(id)) else {
+                continue;
+            };
+            match node {
+                NodeKind::Material3d(material) => {
+                    nodes.materials.push(material);
+                    if material.shared.is_some() {
+                        nodes.shaded.push(material);
+                    }
+                }
+                NodeKind::Light3d(light) => {
+                    nodes.shadows |= may(&light.params.cast_shadows);
+                    nodes.rect_lights |=
+                        matches!(light.params.light, super::Light3dKindDelegate::Rect);
+                }
+                NodeKind::Camera3d(camera) => nodes.cameras.push(camera),
+                _ => {}
+            }
+            pending.extend(
+                node.input_ports()
+                    .into_iter()
+                    .flatten()
+                    .map(|input| input.node),
+            );
+        }
+        nodes
+    }
+
+    /// Whether `output`'s programs shade rect lights.
+    fn lights_rects(&self, output: Render3dOutput) -> bool {
+        self.rect_lights
+            && !matches!(
+                output,
+                Render3dOutput::Depth | Render3dOutput::Normal | Render3dOutput::Albedo
+            )
+    }
+
+    fn lens(&self) -> bool {
+        self.cameras.iter().any(|camera| lens_may_open(camera))
+    }
+}
+
+/// Builds the programs of the surface shaders of `nodes`' materials: the lit draw's with `mattes`
+/// mattes when it is drawn, and split without mattes when a camera's lens may open, as
+/// [`lens_programs`] builds them, and those of `data` outputs. The scenes of a clip's templates
+/// build theirs when first drawn, as masked surfaces do.
+fn surface_programs(
+    programs: &mut Programs<'_>,
+    nodes: &SceneNodes<'_>,
+    mattes: Option<usize>,
+    data: &[Render3dOutput],
+) -> crate::Result<()> {
+    let lens = nodes.lens();
+    for material in &nodes.shaded {
+        let shader = material.shared.as_deref().expect("a surface shader");
+        let at = (material.id, Material3d::KIND);
+        let lit = mattes.map(|mattes| (mattes, false));
+        let split = (lens && mattes.is_some()).then_some((0, true));
+        for (names, split) in lit.into_iter().chain(split) {
+            let extra_targets = lit_row(names, split).1;
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    let program = &surface_lit_programs(names, split)[0];
+                    programs.dynamic_render(at, program, shader, target)?;
+                }
+                Ok(())
+            })?;
+        }
+        for &output in data {
+            let Some([_, program]) = data_program(output) else {
+                continue;
+            };
+            programs.lit(nodes.lights_rects(output), |programs| {
+                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                    programs.dynamic_render(at, program, shader, replace_spec(cull))?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Builds the shadow programs of `nodes`' surface shaders when a light may cast shadows.
+fn surface_shadow_programs(
+    programs: &mut Programs<'_>,
+    nodes: &SceneNodes<'_>,
+) -> crate::Result<()> {
+    if !nodes.shadows {
+        return Ok(());
+    }
+    for material in &nodes.shaded {
+        if may(&material.params.cast_shadows) {
+            let shader = material.shared.as_deref().expect("a surface shader");
+            let target = RenderTargetSpec::depth_only(DepthTest::Write, None);
+            programs.dynamic_render(
+                (material.id, Material3d::KIND),
+                &SURFACE_SHADOW,
+                shader,
+                target,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Render3d {
+    /// Builds the programs drawing the scene `nodes` lit and its data outputs, those of a scene
+    /// with rect lights with their shading. The cameras and materials of a scene with rect lights
+    /// build their plain programs too, which go unused.
+    fn lit_programs(
+        &self,
+        programs: &mut Programs<'_>,
+        nodes: &SceneNodes<'_>,
+    ) -> crate::Result<()> {
+        let reads: Vec<_> = Render3dOutput::of_ports(programs.reads()).collect();
+        // Colour and mattes, read together or alone, draw from one lit draw.
+        let mattes = match reads.contains(&Render3dOutput::Matte) {
+            true => self.params.mattes.0.len(),
+            false => 0,
+        };
+        let color = reads.contains(&Render3dOutput::Color);
+        let mut lit = false;
+        let mut surface_data = Vec::new();
+        for output in reads {
+            if let Some([data_program, _]) = data_program(output) {
+                programs.lit(nodes.lights_rects(output), |programs| {
+                    for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                        programs.render(data_program, replace_spec(cull), 0)?;
+                    }
+                    Ok(())
+                })?;
+                surface_data.push(output);
+                if output == Render3dOutput::Depth {
+                    programs.compute(&SCENE_3D_DEPTH_STORE)?;
+                }
+                continue;
+            }
+            if std::mem::replace(&mut lit, true) {
+                continue;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if color && may(&self.params.path_tracing) && programs.path_traces() {
+                programs.compute(&path::program())?;
+                programs.compute(&path::SHOW)?;
+                // Mattes beside a traced colour are drawn as they are without it.
+                if mattes == 0 {
+                    continue;
+                }
+            }
+            let (shader, _, extra_targets) = lit_programs(mattes, false, false);
+            programs.lit(nodes.rect_lights, |programs| {
+                for (depth, cull) in VARIANTS {
+                    let target = RenderTargetSpec {
+                        extra_targets,
+                        ..spec(depth, cull)
+                    };
+                    programs.render(shader, target, 0)?;
+                }
+                Ok(())
+            })?;
+            crate::gpu::mips::programs(programs)?;
+            // Mattes read alone resolve no colour and draw no background.
+            if color {
+                if self.may_occlude() {
+                    for program in &SCENE_3D_OCCLUSION {
+                        programs.compute(program)?;
+                    }
+                    for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
+                        programs.render(&SCENE_3D_NORMAL, replace_spec(cull), 0)?;
+                    }
+                    surface_data.push(Render3dOutput::Normal);
+                }
+                if self.may_show_background() {
+                    programs.render(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
+                }
+                programs.compute(&SCENE_3D_RESOLVE)?;
+            }
+            if mattes > 0 {
+                programs.compute(&SCENE_3D_MATTE_RESOLVE)?;
+            }
+        }
+        if nodes.rect_lights && lit {
+            for camera in &nodes.cameras {
+                lens_programs(camera, true, programs)?;
+            }
+            programs.lit(true, |programs| {
+                nodes.materials.iter().try_for_each(|material| {
+                    catcher_programs(&material.params.shadow_catcher, programs)
+                })
+            })?;
+        }
+        surface_programs(programs, nodes, lit.then_some(mattes), &surface_data)
+    }
+
     /// What the default `output` is: the output the `output` param selects.
     fn default_output(&self) -> Render3dOutput {
         match self.params.output {
@@ -1068,7 +1666,7 @@ impl Render3d {
         collected: &Collected,
         size: Size,
         data: Render3dOutput,
-        data_program: &'static RenderProgram,
+        [data_program, surface_program]: [&'static RenderProgram; 2],
     ) -> crate::Result<Raster> {
         let shaded = matches!(data, Render3dOutput::Light | Render3dOutput::Albedo);
         let placed;
@@ -1121,7 +1719,7 @@ impl Render3d {
                 data == Render3dOutput::Light,
             )
         });
-        let light_count = direct.as_ref().map_or(0, |direct| direct.count);
+        let light_count = direct.as_ref().map_or([0; 2], |direct| direct.count);
         let atlas = direct.as_ref().and_then(|direct| direct.atlas.as_ref());
         let globals = cx.rec.uniform(&globals(
             &camera,
@@ -1134,10 +1732,18 @@ impl Render3d {
         ));
         let views = atlas.map_or(1, |atlas| atlas.views.len() as u32);
         let tables = Tables::new(cx, collected, &draws, views, (&projectors, atlas))?;
+        let surfaces = SurfaceDraws::new(cx, &collected.shaders, size);
         let clamp = clamp_sampler(cx);
         let mut lit_bindings = Vec::new();
         if let Some(direct) = &direct {
-            let shadows = shadow_pass(cx, atlas, &draws, &tables, unread, clamp)?;
+            let shadows = shadow_pass(
+                cx,
+                atlas,
+                (&draws, &tables, &surfaces),
+                globals,
+                unread,
+                clamp,
+            )?;
             lit_bindings = vec![
                 (4, direct.lights),
                 (20, shadows.views),
@@ -1156,52 +1762,22 @@ impl Render3d {
         let depth = cx
             .rec
             .acquire(size, DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        for (drawn, (run, &run_tables)) in draws.runs.iter().zip(&tables.runs).enumerate() {
-            let program =
-                cx.render_program(data_program, replace_spec(cull(&run.key, &camera)), 0)?;
-            let raster_sampler = plain_raster_sampler(cx, &run.key, clamp);
-            let mut bindings = vec![(0, globals)];
-            bindings.extend(run_bindings(
-                run,
-                run_tables,
-                &tables,
+        draw_data(
+            cx,
+            &camera,
+            (&draws, &tables, &surfaces),
+            &DataDraw {
+                programs: [data_program, surface_program],
+                rect_lights: light_count[1] > 0,
+                every_map: shaded,
+                blended: true,
+                globals,
+                bindings: &lit_bindings,
                 unread,
-                raster_sampler,
-            ));
-            bindings.extend_from_slice(&lit_bindings);
-            let maps = &run.key.maps;
-            let all_maps = [
-                (0, maps.base_color),
-                (1, maps.metallic_roughness),
-                (2, maps.normal),
-                (3, maps.emissive),
-                (4, maps.occlusion),
-            ];
-            // Depth and normals read only the maps that cut surfaces out and tilt their normals.
-            let read_maps = all_maps
-                .into_iter()
-                .filter(|&(slot, _)| shaded || slot == 0 || slot == 2);
-            for (slot, map) in read_maps {
-                let (tex, map_sampler) = map_binding(cx, map, unread, clamp);
-                bindings.push((10 + slot, Res::Tex(tex)));
-                bindings.push((15 + slot, Res::Sampler(map_sampler)));
-            }
-            let load = if drawn == 0 {
-                TargetLoad::Clear
-            } else {
-                TargetLoad::Load
-            };
-            cx.rec.draw_with_depth(
-                program,
-                &bindings,
-                target,
-                load,
-                depth,
-                load,
-                run.vertices,
-                run.instances,
-            );
-        }
+                clamp,
+            },
+            [target, depth],
+        )?;
         if depth_output {
             return store_depth(cx, target, true, size);
         }
@@ -1211,6 +1787,11 @@ impl Render3d {
             bounds: None,
             reduced: None,
         })
+    }
+
+    /// Whether some frame may show ambient occlusion.
+    fn may_occlude(&self) -> bool {
+        !matches!(self.params.ambient_occlusion, Deferred::Value(strength) if strength <= 0.0)
     }
 
     /// Whether some frame may draw the environment map behind the scene.
@@ -1252,7 +1833,7 @@ impl Render3d {
         {
             self.warn_dropped_shadows(cx, collected, atlas);
         }
-        let mut lights: Vec<GpuLight> = lighting
+        let (rects, mut lights): (Vec<GpuLight>, Vec<GpuLight>) = lighting
             .direct
             .iter()
             .enumerate()
@@ -1262,8 +1843,9 @@ impl Render3d {
                     atlas.as_ref().and_then(|atlas| atlas.first_view[index]),
                 )
             })
-            .collect();
-        let count = lights.len() as u32;
+            .partition(|light| light.kind == LIGHT_RECT);
+        let count = [lights.len() as u32, rects.len() as u32];
+        lights.extend(rects);
         if lights.is_empty() {
             lights.push(GpuLight::zeroed());
         }
@@ -1310,48 +1892,12 @@ impl RecordNode for Render3d {
     /// for those drawing shadow maps and catchers, which the lights and surfaces asking for them
     /// build. Masked surfaces and those with a sheen build their programs when first drawn.
     fn programs(&self, programs: &mut Programs<'_>) -> crate::Result<()> {
-        let reads: Vec<_> = Render3dOutput::of_ports(programs.reads()).collect();
-        // Colour and mattes, read together or alone, draw from one lit draw.
-        let mattes = match reads.contains(&Render3dOutput::Matte) {
-            true => self.params.mattes.0.len(),
-            false => 0,
-        };
-        let color = reads.contains(&Render3dOutput::Color);
-        let mut lit = false;
-        for output in reads {
-            if let Some(data_program) = data_program(output) {
-                for cull in [Some(wgpu::Face::Back), Some(wgpu::Face::Front), None] {
-                    programs.render(data_program, replace_spec(cull), 0)?;
-                }
-                if output == Render3dOutput::Depth {
-                    programs.compute(&SCENE_3D_DEPTH_STORE)?;
-                }
-                continue;
-            }
-            if std::mem::replace(&mut lit, true) {
-                continue;
-            }
-            let (shader, _, extra_targets) = lit_programs(mattes, false);
-            for (depth, cull) in VARIANTS {
-                let target = RenderTargetSpec {
-                    extra_targets,
-                    ..spec(depth, cull)
-                };
-                programs.render(shader, target, 0)?;
-            }
-            crate::gpu::mips::programs(programs)?;
-            // Mattes read alone resolve no colour and draw no background.
-            if color {
-                if self.may_show_background() {
-                    programs.render(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
-                }
-                programs.compute(&SCENE_3D_RESOLVE)?;
-            }
-            if mattes > 0 {
-                programs.compute(&SCENE_3D_MATTE_RESOLVE)?;
-            }
-        }
-        Ok(())
+        let graph = programs.graph();
+        let nodes = self.scene.map_or_else(SceneNodes::default, |scene| {
+            SceneNodes::of(graph, scene.node)
+        });
+        self.lit_programs(programs, &nodes)?;
+        surface_shadow_programs(programs, &nodes)
     }
 
     /// Reads of `output` read what the `output` param selects.
@@ -1419,8 +1965,8 @@ impl RecordNode for Render3d {
             Cow::Owned(walk(cx)?)
         };
         let output = Render3dOutput::of_port(port).unwrap_or(self.default_output());
-        if let Some(program) = data_program(output) {
-            return self.record_data(cx, &params, &collected, size, output, program);
+        if let Some(programs) = data_program(output) {
+            return self.record_data(cx, &params, &collected, size, output, programs);
         }
         if output == Render3dOutput::Matte {
             for name in collected.unused_mattes() {
@@ -1442,6 +1988,16 @@ impl RecordNode for Render3d {
             return Ok(cx.transparent(size));
         }
         let draw = |cx: &mut FrameCx<'_>| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if color && params.path_tracing {
+                match path::unsupported(cx, &collected) {
+                    None => return self.record_traced(cx, &params, collected, size, mattes),
+                    Some(reason) => cx.warn(
+                        self.id,
+                        crate::error::WarningKind::PathTracingUnavailable { reason },
+                    ),
+                }
+            }
             self.record_lit(cx, &params, collected.into_owned(), size, (color, mattes))
         };
         let (color, matte) = match both {
@@ -1456,6 +2012,28 @@ impl RecordNode for Render3d {
 }
 
 impl Render3d {
+    /// [`Self::record_lit`] with the colour path traced beside mattes drawn as they always are.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_traced(
+        &self,
+        cx: &mut FrameCx<'_>,
+        params: &super::Render3dParams,
+        collected: Cow<'_, Collected>,
+        size: Size,
+        mattes: usize,
+    ) -> crate::Result<(Raster, Raster)> {
+        let matte = match mattes {
+            0 => cx.transparent(size),
+            _ => {
+                let collected = Collected::clone(&collected);
+                self.record_lit(cx, params, collected, size, (false, mattes))?
+                    .1
+            }
+        };
+        let color = path::record(cx, self, params, collected.into_owned(), size)?;
+        Ok((color, matte))
+    }
+
     /// Draws the lit scene `collected` holds at `size`, with the mattes of its first `mattes`
     /// matte names beside it, and returns the colour and the mattes, transparent for none. The
     /// draws always write colour, but only `want_color` resolves it, or sums it through the lens,
@@ -1518,7 +2096,13 @@ impl Render3d {
             aspect,
             false,
         );
-        let centre = globals(
+        let samples = params.dof_samples.clamp(0, i64::from(MAX_DOF_SAMPLES)) as u32;
+        let lens = lens_samples(&camera, samples);
+        // Views through a lens draw exposed light, which the resolve tone maps once they are
+        // summed, and the colour of unlit rasters and fog apart from it when the scene has any.
+        let lensed = !lens.is_empty() && want_color;
+        let split = lensed && shows_displayed_color(scene, params);
+        let mut centre = globals(
             &camera,
             aspect,
             light_count,
@@ -1527,7 +2111,11 @@ impl Render3d {
             fog,
             supersample,
         );
+        if lensed {
+            centre.tone_mapping = TONE_LIGHT;
+        }
         let globals = cx.rec.uniform(&centre);
+        let surfaces = SurfaceDraws::new(cx, &collected.shaders, size);
         let views = atlas.as_ref().map_or(1, |atlas| atlas.views.len() as u32);
         let tables = Tables::new(cx, &collected, &draws, views, (&projectors, atlas.as_ref()))?;
 
@@ -1541,7 +2129,7 @@ impl Render3d {
             DEPTH_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
-        let extra_targets = lit_programs(mattes, false).2;
+        let extra_targets = lit_programs(mattes, split, false).2;
         let mut targets = vec![color];
         for _ in 0..extra_targets {
             targets.push(cx.rec.acquire(
@@ -1561,16 +2149,43 @@ impl Render3d {
             views: shadow_views,
             map: shadow_map,
             sampler: shadow_sampler,
-        } = shadow_pass(cx, atlas.as_ref(), &draws, &tables, unread, clamp)?;
+        } = shadow_pass(
+            cx,
+            atlas.as_ref(),
+            (&draws, &tables, &surfaces),
+            globals,
+            unread,
+            clamp,
+        )?;
 
+        let occlusion = match want_color {
+            true => occlusion_pass(
+                cx,
+                params,
+                &camera,
+                (&draws, &tables, &surfaces),
+                (globals, &centre),
+                (unread, clamp),
+                size,
+            )?,
+            false => None,
+        };
+        let gpu_environment = |view_proj| {
+            let seen = gpu_environment(environment.as_ref(), view_proj, params);
+            match &occlusion {
+                None => seen,
+                Some(occlusion) => GpuEnvironment {
+                    occlusion: 1,
+                    occlusion_view: occlusion.view,
+                    occlusion_back: occlusion.back,
+                    ..seen
+                },
+            }
+        };
         let environment_bindings = bind_environment(
             cx,
             environment.as_ref(),
-            &gpu_environment(
-                environment.as_ref(),
-                camera.projection_matrix(aspect) * camera.view(),
-                params,
-            ),
+            &gpu_environment(camera.projection_matrix(aspect) * camera.view()),
             unread,
             lights,
             draws.runs.iter().any(|run| run.key.sheen),
@@ -1581,9 +2196,16 @@ impl Render3d {
             sampler: environment_sampler,
             brdf: environment_brdf,
         } = environment_bindings;
+        // Rect lights read the LTC table, which binds the lights in its place without them.
+        let ltc = if light_count[1] > 0 {
+            let (rec, cache) = cx.scene_cache();
+            Res::Buffer(cache.environments.ltc(rec))
+        } else {
+            lights
+        };
 
-        let samples = params.dof_samples.clamp(0, i64::from(MAX_DOF_SAMPLES)) as u32;
-        let lens = lens_samples(&camera, samples);
+        let occlusion_map = occlusion.as_ref().map_or(unread, |occlusion| occlusion.map);
+
         // A pinhole records each run as it is built; a lens keeps them to record once per view.
         let mut lit_draws = Vec::with_capacity(if lens.is_empty() { 0 } else { draws.runs.len() });
         for (drawn, (run, &run_tables)) in draws.runs.iter().zip(&tables.runs).enumerate() {
@@ -1602,34 +2224,28 @@ impl Render3d {
                 extra_targets,
                 ..target
             };
-            let (lit, masked, _) = lit_programs(mattes, run.key.sheen);
-            let shader = if run.key.masked && !run.key.shadow_catcher {
-                masked
-            } else {
-                lit
+            let masked_run = run.key.masked && !run.key.shadow_catcher;
+            let program = lit_program(cx, light_count[1] > 0, |cx| match run.key.shader {
+                Some(index) => {
+                    let program = &surface_lit_programs(mattes, split)[usize::from(masked_run)];
+                    surfaces.program(cx, index, program, target)
+                }
+                None => {
+                    let (lit, masked, _) = lit_programs(mattes, split, run.key.sheen);
+                    cx.render_program(if masked_run { masked } else { lit }, target, variant)
+                }
+            })?;
+            let sampler = |cx: &mut FrameCx<'_>, texture: TexRef| {
+                if run.key.nearest {
+                    nearest_sampler(cx)
+                } else if mipped.contains(&texture) {
+                    mipped_sampler
+                } else {
+                    clamp
+                }
             };
-            let program = cx.render_program(shader, target, variant)?;
-            let maps = &run.key.maps;
-            let maps = [
-                maps.base_color,
-                maps.metallic_roughness,
-                maps.normal,
-                maps.emissive,
-                maps.occlusion,
-                maps.sheen_color,
-                maps.sheen_roughness,
-            ];
-            let raster_sampler = if run.key.nearest {
-                nearest_sampler(cx)
-            } else if run
-                .key
-                .texture
-                .is_some_and(|texture| mipped.contains(&texture))
-            {
-                mipped_sampler
-            } else {
-                clamp
-            };
+            let raster_sampler = sampler(cx, run.key.texture.unwrap_or(unread));
+            let maps = map_bindings(cx, &run.key, unread, clamp, sampler);
             let mut bindings = vec![
                 (0, globals),
                 (4, lights),
@@ -1640,6 +2256,8 @@ impl Render3d {
                 (24, Res::Tex(environment_map)),
                 (26, Res::Sampler(environment_sampler)),
                 (27, environment_brdf),
+                (38, ltc),
+                (39, Res::Tex(occlusion_map)),
             ];
             bindings.extend(run_bindings(
                 run,
@@ -1650,14 +2268,16 @@ impl Render3d {
             ));
             // The first five maps bind their textures from 10 and samplers from 15, and the
             // sheen's from 32 and 34.
-            for (slot, map) in (0..).zip(maps) {
-                let (texture, sampler) = map_binding(cx, map, unread, clamp);
+            for (slot, (texture, sampler)) in (0..).zip(maps) {
                 let (texture_binding, sampler_binding) = match slot {
                     0..5 => (10 + slot, 15 + slot),
                     _ => (27 + slot, 29 + slot),
                 };
                 bindings.push((texture_binding, Res::Tex(texture)));
                 bindings.push((sampler_binding, Res::Sampler(sampler)));
+            }
+            if let Some(index) = run.key.shader {
+                bindings.extend(surfaces.bindings(index));
             }
             let draw = LitDraw {
                 program,
@@ -1674,7 +2294,7 @@ impl Render3d {
         let background = environment.as_ref().filter(|_| background);
         if lens.is_empty() {
             if let Some(loaded) = background {
-                background_pass(cx, loaded, globals, &environment_bindings, color, &draws)?;
+                background_pass(cx, loaded, globals, &environment_bindings, &[color], &draws)?;
             }
             let color = match want_color {
                 true => resolve(cx, color, supersample, size)?,
@@ -1689,8 +2309,19 @@ impl Render3d {
             return Ok((color, matte));
         }
 
+        // A shadow catcher darkens the background as it is shown, so a split view draws it beside
+        // the light rather than as light.
+        let catcher = split
+            && scene
+                .objects
+                .iter()
+                .any(|object| object.surface.shadow_catcher);
+        let background_targets = match catcher {
+            true => &targets[..3],
+            false => &targets[..1],
+        };
         // Each view through the lens is drawn into the same targets and added to the sums.
-        let drawn_mattes = !draws.runs.is_empty() && targets.len() > 1;
+        let drawn_mattes = !draws.runs.is_empty() && mattes > 0;
         let sums = LensSums::new(cx, size, want_color, drawn_mattes);
         let mut outputs = None;
         for (index, &offset) in lens.iter().enumerate() {
@@ -1700,9 +2331,7 @@ impl Render3d {
                 camera_position: camera.lens_position(offset).into(),
                 ..centre
             });
-            let environment_uniform =
-                cx.rec
-                    .uniform(&gpu_environment(environment.as_ref(), view_proj, params));
+            let environment_uniform = cx.rec.uniform(&gpu_environment(view_proj));
             draw_lit(
                 cx,
                 &mut lit_draws,
@@ -1715,9 +2344,22 @@ impl Render3d {
                     uniform: environment_uniform,
                     ..environment_bindings
                 };
-                background_pass(cx, loaded, globals, &environment, color, &draws)?;
+                background_pass(
+                    cx,
+                    loaded,
+                    globals,
+                    &environment,
+                    background_targets,
+                    &draws,
+                )?;
             }
-            outputs = sums.add(cx, &targets, supersample, (index, lens.len()))?;
+            let view = LensView {
+                targets: &targets,
+                split,
+                supersample,
+                tone_mapping: params.tone_mapping as u32,
+            };
+            outputs = sums.add(cx, &view, (index, lens.len()))?;
         }
         Ok(outputs.unwrap_or_else(|| (cx.transparent(size), cx.transparent(size))))
     }
@@ -1779,6 +2421,165 @@ fn record_lit(
     );
 }
 
+/// What [`draw_data`] draws of a scene.
+struct DataDraw<'a> {
+    /// The program of runs without a surface shader, and of those with one.
+    programs: [&'static RenderProgram; 2],
+    rect_lights: bool,
+    /// Whether the programs read every map, rather than those that cut surfaces out and tilt
+    /// their normals.
+    every_map: bool,
+    /// Whether blended runs are drawn, where they are solid.
+    blended: bool,
+    globals: Res,
+    /// What the programs bind beside every run's own.
+    bindings: &'a [(u32, Res)],
+    unread: TexRef,
+    clamp: lumen_gpu::SamplerRef,
+}
+
+/// Draws a data output of `draws` seen through `camera` into `target`, depth tested against
+/// `depth`, clearing both first. Returns whether there was a run to draw.
+fn draw_data(
+    cx: &mut FrameCx<'_>,
+    camera: &Camera,
+    (draws, tables, surfaces): (&Draws<GpuMesh, TexRef>, &Tables, &SurfaceDraws<'_>),
+    data: &DataDraw<'_>,
+    [target, depth]: [TexRef; 2],
+) -> crate::Result<bool> {
+    let runs = draws.runs.iter().zip(&tables.runs);
+    let mut load = TargetLoad::Clear;
+    let mut any = false;
+    for (run, &run_tables) in runs.filter(|(run, _)| data.blended || !run.key.blend) {
+        let spec = replace_spec(cull(&run.key, camera));
+        let [program, surface_program] = data.programs;
+        let program = lit_program(cx, data.rect_lights, |cx| match run.key.shader {
+            Some(index) => surfaces.program(cx, index, surface_program, spec),
+            None => cx.render_program(program, spec, 0),
+        })?;
+        let raster_sampler = plain_raster_sampler(cx, &run.key, data.clamp);
+        let mut bindings = vec![(0, data.globals)];
+        bindings.extend(run_bindings(
+            run,
+            run_tables,
+            tables,
+            data.unread,
+            raster_sampler,
+        ));
+        bindings.extend_from_slice(data.bindings);
+        let maps = map_bindings(cx, &run.key, data.unread, data.clamp, |_, _| raster_sampler);
+        // A surface shader may read any map.
+        let read_maps = (0..5).zip(maps).filter(|&(slot, _)| {
+            data.every_map || run.key.shader.is_some() || slot == 0 || slot == 2
+        });
+        for (slot, (tex, map_sampler)) in read_maps {
+            bindings.push((10 + slot, Res::Tex(tex)));
+            bindings.push((15 + slot, Res::Sampler(map_sampler)));
+        }
+        if let Some(index) = run.key.shader {
+            bindings.extend(surfaces.bindings(index));
+        }
+        cx.rec.draw_with_depth(
+            program,
+            &bindings,
+            target,
+            load,
+            depth,
+            load,
+            run.vertices,
+            run.instances,
+        );
+        load = TargetLoad::Load;
+        any = true;
+    }
+    Ok(any)
+}
+
+/// The ambient occlusion of a scene seen through a camera's centre: how much of the light from all
+/// around reaches each output pixel, and the view the lit draws look it up by.
+struct Occlusion {
+    map: TexRef,
+    view: [[f32; 4]; 4],
+    back: [f32; 4],
+}
+
+/// Draws the depth and normals of `draws` seen through `camera` at `size`, and finds the ambient
+/// occlusion `params` ask for from them, or `None` when nothing shows it. Blended surfaces neither
+/// hide light nor are darkened.
+fn occlusion_pass(
+    cx: &mut FrameCx<'_>,
+    params: &super::Render3dParams,
+    camera: &Camera,
+    scene: (&Draws<GpuMesh, TexRef>, &Tables, &SurfaceDraws<'_>),
+    (globals, centre): (Res, &GpuGlobals),
+    (unread, clamp): (TexRef, lumen_gpu::SamplerRef),
+    size: Size,
+) -> crate::Result<Option<Occlusion>> {
+    let strength = params.ambient_occlusion.clamp(0.0, 1.0) as f32;
+    let radius = params.ambient_occlusion_radius as f32;
+    let lit_around = centre.environment > 0.0 || centre.ambient != [0.0; 3];
+    if strength <= 0.0 || radius.is_nan() || radius <= 0.0 || !lit_around {
+        return Ok(None);
+    }
+    let normals = cx.rec.acquire(
+        size,
+        COLOR_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let depth = cx.rec.acquire(
+        size,
+        DEPTH_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    );
+    let data = DataDraw {
+        programs: [&SCENE_3D_NORMAL, &SURFACE_NORMAL],
+        rect_lights: false,
+        every_map: false,
+        blended: false,
+        globals,
+        bindings: &[],
+        unread,
+        clamp,
+    };
+    if !draw_data(cx, camera, scene, &data, [normals, depth])? {
+        return Ok(None);
+    }
+    let aspect = size.width as f32 / size.height.max(1) as f32;
+    let projection = camera.projection_matrix(aspect);
+    let view_proj = projection * camera.view();
+    let uniform = cx.rec.uniform(&OcclusionParams {
+        clip_to_world: view_proj.inverse().to_cols_array_2d(),
+        right: centre.camera_right,
+        radius,
+        up: centre.camera_up,
+        strength,
+        back: centre.camera_back,
+        orthographic: centre.orthographic,
+        position: centre.camera_position,
+        scale: projection.y_axis.y * size.height as f32 * 0.5,
+    });
+    let mut map = unread;
+    for program in &SCENE_3D_OCCLUSION {
+        let output = cx.storage_target(size);
+        let program = cx.program(program)?;
+        let bindings = [
+            (0, Res::Tex(normals)),
+            (1, uniform),
+            (2, Res::Tex(output)),
+            (3, Res::Tex(depth)),
+            (4, Res::Tex(map)),
+        ];
+        cx.dispatch(program, &bindings, dispatch_for(size));
+        map = output;
+    }
+    let back = lumen_3d::glam::Vec3::from(centre.camera_back);
+    Ok(Some(Occlusion {
+        map,
+        view: view_proj.to_cols_array_2d(),
+        back: back.extend(back.dot(camera.position())).into(),
+    }))
+}
+
 /// The places on `camera`'s lens that `render_3d` draws `samples` views from for its depth of
 /// field, or none when it draws one view, through a pinhole.
 fn lens_samples(camera: &Camera, samples: u32) -> Vec<lumen_3d::glam::Vec2> {
@@ -1791,28 +2592,38 @@ fn lens_samples(camera: &Camera, samples: u32) -> Vec<lumen_3d::glam::Vec2> {
     }
 }
 
-/// The sums of the views through the lens drawn so far, averaged down to the output: the colour's
-/// and the mattes', each when it is wanted. Each pair takes turns holding the sum read and the sum
-/// written.
+/// The sums of the views through the lens drawn so far, averaged down to the output: the colour's,
+/// as the light, the displayed colour and how bright the light is spread, and the mattes', each
+/// when it is wanted. Each pair takes turns holding the sum read and the sum written.
 struct LensSums {
     size: Size,
-    color: Option<[TexRef; 2]>,
+    color: Option<[[TexRef; 2]; 3]>,
     mattes: Option<[TexRef; 2]>,
+}
+
+/// A view through the lens drawn into `targets`: the colour, or split into the light, the
+/// displayed colour and the target holding the fourth matte and how much the displayed colour
+/// covers, then the matte targets.
+struct LensView<'a> {
+    targets: &'a [TexRef],
+    split: bool,
+    supersample: u32,
+    tone_mapping: u32,
 }
 
 impl LensSums {
     fn new(cx: &mut FrameCx<'_>, size: Size, color: bool, mattes: bool) -> Self {
-        let mut pair = || {
+        let mut pair = |format| {
             [(); 2].map(|_| {
                 cx.rec.acquire(
                     size,
-                    SUM_FORMAT,
-                    lumen_gpu::TextureDesc::storage(size, SUM_FORMAT).usage,
+                    format,
+                    lumen_gpu::TextureDesc::storage(size, format).usage,
                 )
             })
         };
-        let color = color.then(&mut pair);
-        let mattes = mattes.then(pair);
+        let color = color.then(|| [pair(SUM_FORMAT), pair(SUM_FORMAT), pair(BRIGHT_SUM_FORMAT)]);
+        let mattes = mattes.then(|| pair(SUM_FORMAT));
         Self {
             size,
             color,
@@ -1820,39 +2631,59 @@ impl LensSums {
         }
     }
 
-    /// Adds the view numbered `index` of `count`, drawn into `targets`, colour first and then the
-    /// matte targets. The last view returns the colour and matte outputs, transparent for a sum
-    /// not kept.
+    /// Adds `view`, numbered `index` of `count`. The last view returns the colour and matte
+    /// outputs, transparent for a sum not kept.
     fn add(
         &self,
         cx: &mut FrameCx<'_>,
-        targets: &[TexRef],
-        supersample: u32,
+        view: &LensView<'_>,
         (index, count): (usize, usize),
     ) -> crate::Result<Option<(Raster, Raster)>> {
-        let view = SummedView {
+        let targets = view.targets;
+        let light = targets[0];
+        let (shown, cover, mattes) = match view.split {
+            true => (targets[1], targets[2], &targets[3..]),
+            false => (light, light, &targets[1..]),
+        };
+        // A split view keeps its fourth matte beside the displayed colour's coverage.
+        let (first, second) = match (view.split, mattes) {
+            (true, &[first]) => (Some(first), Some(cover)),
+            (false, &[first, ref second @ ..]) => (Some(first), second.first().copied()),
+            _ => (None, None),
+        };
+        let summed = SummedView {
             params: cx.rec.uniform(&ResolveParams {
-                supersample,
-                second: u32::from(targets.len() > 2),
+                supersample: view.supersample,
+                second: u32::from(second.is_some()),
                 first: u32::from(index == 0),
                 weight: 1.0 / count as f32,
+                tone_mapping: view.tone_mapping,
+                split: u32::from(view.split),
+                _pad: [0; 2],
             }),
             index,
             last: index + 1 == count,
             size: self.size,
         };
         let color = match self.color {
-            Some(sums) => view.add(cx, &LENS_COLOR, sums, (targets[0], targets[0]))?,
+            Some([light_sums, shown_sums, bright_sums]) => summed.add(
+                cx,
+                &LENS_COLOR,
+                &[(0, light), (6, shown), (7, cover)],
+                &[(4, light_sums), (8, shown_sums), (10, bright_sums)],
+            )?,
             None => None,
         };
-        let matte = match (self.mattes, &targets[1..]) {
-            (Some(sums), &[first, ref second @ ..]) => {
-                let second = second.first().copied().unwrap_or(first);
-                view.add(cx, &LENS_MATTE, sums, (first, second))?
-            }
+        let matte = match (self.mattes, first) {
+            (Some(sums), Some(first)) => summed.add(
+                cx,
+                &LENS_MATTE,
+                &[(0, first), (3, second.unwrap_or(first))],
+                &[(4, sums)],
+            )?,
             _ => None,
         };
-        if !view.last {
+        if !summed.last {
             return Ok(None);
         }
         let color = color.unwrap_or_else(|| cx.transparent(self.size));
@@ -1870,38 +2701,44 @@ struct SummedView {
 }
 
 impl SummedView {
-    /// Adds the view, drawn into `sample` and the `second` matte target, to `sums` with the add
-    /// and last of `programs`, and returns the output on the last view.
+    /// Adds the view, drawn into the `inputs` bound by number, the first of them first, to `sums`,
+    /// each bound by the number reading it and written at the next, with the add and last of
+    /// `programs`, and returns the output on the last view.
     fn add(
         &self,
         cx: &mut FrameCx<'_>,
         programs: &[ComputeProgram; 2],
-        sums: [TexRef; 2],
-        (sample, second): (TexRef, TexRef),
+        inputs: &[(u32, TexRef)],
+        sums: &[(u32, [TexRef; 2])],
     ) -> crate::Result<Option<Raster>> {
-        // The first view reads no sum, so it binds the sample in its place.
-        let previous = match self.index {
-            0 => sample,
-            index => sums[(index + 1) % 2],
-        };
-        let (program, store, target) = match self.last {
-            true => (&programs[1], 2, cx.storage_target(self.size)),
-            false => (&programs[0], 5, sums[self.index % 2]),
-        };
-        let program = cx.program(program)?;
+        let mut bindings: Vec<_> = inputs
+            .iter()
+            .map(|&(binding, tex)| (binding, Res::Tex(tex)))
+            .collect();
+        bindings.push((1, self.params));
+        for &(read, pair) in sums {
+            // The first view reads no sum, so it binds its first input in its place.
+            let previous = match self.index {
+                0 => inputs[0].1,
+                index => pair[(index + 1) % 2],
+            };
+            bindings.push((read, Res::Tex(previous)));
+            if !self.last {
+                bindings.push((read + 1, Res::Tex(pair[self.index % 2])));
+            }
+        }
+        let output = self.last.then(|| cx.storage_target(self.size));
+        if let Some(output) = output {
+            bindings.push((2, Res::Tex(output)));
+        }
+        let program = cx.program(&programs[usize::from(self.last)])?;
         cx.dispatch(
             program,
-            &[
-                (0, Res::Tex(sample)),
-                (1, self.params),
-                (3, Res::Tex(second)),
-                (4, Res::Tex(previous)),
-                (store, Res::Tex(target)),
-            ],
+            &bindings,
             crate::gpu::frame_graph::dispatch_for(self.size),
         );
-        Ok(self.last.then(|| Raster {
-            tex: target,
+        Ok(output.map(|tex| Raster {
+            tex,
             domain: TextureDomain::full_frame(self.size),
             bounds: None,
             reduced: None,
@@ -1918,12 +2755,12 @@ struct Shadows {
 }
 
 /// Draws the shadow casters of `draws` into `atlas`'s views, or takes the empty shadow map when
-/// no light casts one.
+/// no light casts one. Casters with a surface shader also bind the render's `globals`.
 fn shadow_pass(
     cx: &mut FrameCx<'_>,
     atlas: Option<&ShadowAtlas>,
-    draws: &Draws<GpuMesh, TexRef>,
-    tables: &Tables,
+    (draws, tables, surfaces): (&Draws<GpuMesh, TexRef>, &Tables, &SurfaceDraws<'_>),
+    globals: Res,
     unread: TexRef,
     clamp: lumen_gpu::SamplerRef,
 ) -> crate::Result<Shadows> {
@@ -1943,11 +2780,8 @@ fn shadow_pass(
                 DEPTH_FORMAT,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             );
-            let program = cx.render_program(
-                &SCENE_3D_SHADOW,
-                RenderTargetSpec::depth_only(DepthTest::Write, None),
-                0,
-            )?;
+            let target = RenderTargetSpec::depth_only(DepthTest::Write, None);
+            let program = cx.render_program(&SCENE_3D_SHADOW, target, 0)?;
             let views = atlas.views.len() as u32;
             let casting = draws.runs.iter().zip(&tables.runs);
             for (cast, (run, &run_tables)) in
@@ -1968,6 +2802,19 @@ fn shadow_pass(
                     unread,
                     raster_sampler,
                 ));
+                let program = match run.key.shader {
+                    Some(index) => {
+                        let maps = map_bindings(cx, &run.key, unread, clamp, |_, _| raster_sampler);
+                        for (slot, (tex, map_sampler)) in (0..5).zip(maps).skip(1) {
+                            bindings.push((10 + slot, Res::Tex(tex)));
+                            bindings.push((15 + slot, Res::Sampler(map_sampler)));
+                        }
+                        bindings.push((0, globals));
+                        bindings.extend(surfaces.bindings(index));
+                        surfaces.program(cx, index, &SURFACE_SHADOW, target)?
+                    }
+                    None => program,
+                };
                 let load = if cast == 0 {
                     TargetLoad::Clear
                 } else {
@@ -2052,13 +2899,14 @@ fn bind_environment(
     }
 }
 
-/// Draws `loaded`'s background behind what the main pass drew into `color`.
+/// Draws `loaded`'s background behind what the main pass drew into `targets`: the colour, or a
+/// split view's light, displayed colour and the target holding how much that covers.
 fn background_pass(
     cx: &mut FrameCx<'_>,
     loaded: &super::environment::LoadedEnvironment,
     globals: Res,
     environment: &EnvironmentBindings,
-    color: TexRef,
+    targets: &[TexRef],
     draws: &Draws<GpuMesh, TexRef>,
 ) -> crate::Result<()> {
     let EnvironmentBindings {
@@ -2066,7 +2914,10 @@ fn background_pass(
         sampler: environment_sampler,
         ..
     } = *environment;
-    let program = cx.render_program(&SCENE_3D_BACKGROUND, background_spec(), 0)?;
+    let program = match targets.len() {
+        1 => cx.render_program(&SCENE_3D_BACKGROUND, background_spec(), 0)?,
+        _ => cx.render_program(&SCENE_3D_BACKGROUND_SPLIT, split_background_spec(), 0)?,
+    };
     let bindings = [
         (0, globals),
         (23, environment_uniform),
@@ -2082,7 +2933,7 @@ fn background_pass(
     } else {
         TargetLoad::Load
     };
-    cx.rec.draw(program, &bindings, color, load, 3, 1, None);
+    cx.rec.draw_targets(program, &bindings, targets, load, 3, 1);
     Ok(())
 }
 
@@ -2216,20 +3067,7 @@ impl Tables {
             map_uvs.push(GpuMapUv::zeroed());
         }
         let map_uvs = cx.rec.storage_parts(&[bytemuck::cast_slice(&map_uvs)]);
-        let mut weights = scene.weights.clone();
-        if weights.is_empty() {
-            weights.push(0.0);
-        }
-        let weights = cx.rec.storage_parts(&[bytemuck::cast_slice(&weights)]);
-        let mut joints: Vec<[[f32; 4]; 4]> = scene
-            .joints
-            .iter()
-            .map(|joint| joint.to_cols_array_2d())
-            .collect();
-        if joints.is_empty() {
-            joints.push([[0.0; 4]; 4]);
-        }
-        let joints = cx.rec.storage_parts(&[bytemuck::cast_slice(&joints)]);
+        let (weights, joints) = pose_tables(cx, scene);
         let mut lists: Vec<Option<Res>> = vec![None; collected.lists.len()];
         let runs = draws
             .runs
@@ -2271,6 +3109,27 @@ impl Tables {
             runs,
         })
     }
+}
+
+/// The morph target weights and joint matrices that pose `scene`'s objects.
+fn pose_tables(cx: &mut FrameCx<'_>, scene: &lumen_3d::Scene<GpuMesh, TexRef>) -> (Res, Res) {
+    let mut weights = scene.weights.clone();
+    if weights.is_empty() {
+        weights.push(0.0);
+    }
+    let weights = cx.rec.storage_parts(&[bytemuck::cast_slice(&weights)]);
+    let mut joints: Vec<[[f32; 4]; 4]> = scene
+        .joints
+        .iter()
+        .map(|joint| joint.to_cols_array_2d())
+        .collect();
+    if joints.is_empty() {
+        joints.push([[0.0; 4]; 4]);
+    }
+    (
+        weights,
+        cx.rec.storage_parts(&[bytemuck::cast_slice(&joints)]),
+    )
 }
 
 /// The instance buffer of `list`: kept on the GPU while frames draw the same placements, else
@@ -2331,6 +3190,41 @@ fn map_binding(
         ),
         None => (unread, clamp),
     }
+}
+
+/// The texture and sampler of each of `key`'s map slots, or `unread` and `clamp` for an empty one.
+/// A material_3d's raster maps take the slots of the glTF metallic-roughness, normal and occlusion
+/// maps, which it never has, read with `raster_sampler` as its texture is: roughness, normals and
+/// metalness.
+fn map_bindings(
+    cx: &mut FrameCx<'_>,
+    key: &DrawKey<GpuMesh, TexRef>,
+    unread: TexRef,
+    clamp: lumen_gpu::SamplerRef,
+    mut raster_sampler: impl FnMut(&mut FrameCx<'_>, TexRef) -> lumen_gpu::SamplerRef,
+) -> [(TexRef, lumen_gpu::SamplerRef); MAP_SLOTS] {
+    let maps = &key.maps;
+    let mut slots = [
+        maps.base_color,
+        maps.metallic_roughness,
+        maps.normal,
+        maps.emissive,
+        maps.occlusion,
+        maps.sheen_color,
+        maps.sheen_roughness,
+    ]
+    .map(|map| map_binding(cx, map, unread, clamp));
+    let rasters = &key.raster_maps;
+    for (slot, raster) in [
+        (1, rasters.roughness),
+        (2, rasters.normal),
+        (4, rasters.metallic),
+    ] {
+        if let Some(texture) = raster {
+            slots[slot] = (texture, raster_sampler(cx, texture));
+        }
+    }
+    slots
 }
 
 /// The sampler a run reads its raster with outside the colour pass: `clamp`, or the nearest
@@ -2415,36 +3309,44 @@ fn mip_rasters(
         .iter()
         .map(|&(node, raster)| (raster.tex, (node, raster)))
         .collect();
-    if collected
-        .scene
-        .objects
-        .iter()
-        .any(|object| object.surface.texture.is_some() && Some(object.mesh) != collected.quad)
-    {
+    let rasters_of = |surface: &lumen_3d::Surface<TexRef>| {
+        surface
+            .texture
+            .into_iter()
+            .chain(surface.raster_maps.iter())
+    };
+    if collected.scene.objects.iter().any(|object| {
+        rasters_of(&object.surface).next().is_some() && Some(object.mesh) != collected.quad
+    }) {
         collected.place_bounds();
     }
     // The most texels of each raster any object shows in a pixel.
     let mut worst: std::collections::HashMap<TexRef, f32> = Default::default();
-    for object in &collected.scene.objects {
-        let Some(tex) = object.surface.texture.filter(|_| !object.surface.nearest) else {
-            continue;
-        };
-        let Some(&(_, raster)) = rasters.get(&tex) else {
-            continue;
-        };
-        let size = raster.domain.storage_size;
-        // A shape's or model's surface can stretch a raster across any form, so a texel's
-        // footprint isn't known from the object's bounds: its raster gets all its levels wherever
-        // it is in view.
-        let shown = if Some(object.mesh) == collected.quad {
-            mips::plane_texels_per_pixel(&object.world, &view_proj, size, target)
-        } else {
-            (mips::model_raster_is_mipped(size) && mips::bounds_in_view(&object.bounds, &view_proj))
+    for object in collected
+        .scene
+        .objects
+        .iter()
+        .filter(|object| !object.surface.nearest)
+    {
+        for tex in rasters_of(&object.surface) {
+            let Some(&(_, raster)) = rasters.get(&tex) else {
+                continue;
+            };
+            let size = raster.domain.storage_size;
+            // A shape's or model's surface can stretch a raster across any form, so a texel's
+            // footprint isn't known from the object's bounds: its raster gets all its levels
+            // wherever it is in view.
+            let shown = if Some(object.mesh) == collected.quad {
+                mips::plane_texels_per_pixel(&object.world, &view_proj, size, target)
+            } else {
+                (mips::model_raster_is_mipped(size)
+                    && mips::bounds_in_view(&object.bounds, &view_proj))
                 .then_some(f32::INFINITY)
-        };
-        if let Some(shown) = shown {
-            let worst = worst.entry(tex).or_insert(shown);
-            *worst = worst.max(shown);
+            };
+            if let Some(shown) = shown {
+                let worst = worst.entry(tex).or_insert(shown);
+                *worst = worst.max(shown);
+            }
         }
     }
     let mut made = std::collections::HashMap::new();
@@ -2460,12 +3362,11 @@ fn mip_rasters(
             );
         }
     }
+    let mipped = |texture: TexRef| made.get(&texture).copied().unwrap_or(texture);
     for object in &mut collected.scene.objects {
-        if let Some(texture) = object.surface.texture.as_mut()
-            && let Some(&mipped) = made.get(texture)
-        {
-            *texture = mipped;
-        }
+        let surface = &mut object.surface;
+        surface.texture = surface.texture.map(mipped);
+        surface.raster_maps = surface.raster_maps.map(mipped);
     }
     Ok(made.into_values().collect())
 }
@@ -2485,14 +3386,19 @@ fn gpu_environment(
         roughest: loaded.map_or(0.0, |loaded| loaded.levels.saturating_sub(1) as f32),
         background_blur: params.environment_background_blur.clamp(0.0, 1.0) as f32,
         map: u32::from(loaded.is_some()),
-        _pad: [0; 3],
+        tone_mapping: params.tone_mapping as u32,
+        occlusion: 0,
+        _pad: 0,
+        occlusion_view: [[0.0; 4]; 4],
+        occlusion_back: [0.0; 4],
     }
 }
 
+/// The globals with `[light_count, rect_lights]` lights.
 fn globals(
     camera: &Camera,
     aspect: f32,
-    light_count: u32,
+    [light_count, rect_lights]: [u32; 2],
     lighting: &Lighting,
     params: &super::Render3dParams,
     fog: [f32; 4],
@@ -2514,7 +3420,7 @@ fn globals(
         tone_mapping: params.tone_mapping as u32,
         exposure: (params.exposure as f32).exp2(),
         supersample,
-        _pad: 0,
+        rect_lights,
         camera_right: axis(lumen_3d::glam::Vec3::X).into(),
         depth_near,
         camera_up: axis(lumen_3d::glam::Vec3::Y).into(),

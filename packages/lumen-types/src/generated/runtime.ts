@@ -79,6 +79,10 @@ export type DiagnosticCode =
   | "scene.shadow_limit"
   /** A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0. */
   | "scene.matte_unused"
+  /** A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized. */
+  | "scene.path_tracing_unavailable"
+  /** A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays. */
+  | "scene.denoiser_unavailable"
   /** A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn. */
   | "scene.model_primitives_skipped"
   /** A `model_3d`'s `variant` names a material variant its model lacks, so it shows its default materials. */
@@ -127,6 +131,8 @@ export type DiagnosticCode =
   | "render.invalid_output_type"
   /** The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed. */
   | "render.gpu"
+  /** The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once. */
+  | "render.out_of_memory"
   /** The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit. */
   | "render.limit"
   /** The engine, or a host's resolver or render target, broke a contract the render relies on, such as a poisoned lock or a stale recorded frame uploaded. Not the composition's fault. Trying again helps only for fonts that kept loading, which stay loaded for the next render. */
@@ -175,6 +181,8 @@ export const diagnosticCodes = [
   { code: "font.no_outlines", severity: "warning", foundBy: "render", meaning: "A `text_2d` or `text_3d` node's glyphs have no outlines, such as colour emoji, so they are left out." },
   { code: "scene.shadow_limit", severity: "warning", foundBy: "render", meaning: "A `render_3d` scene has more than 8 lights casting shadows, so those past the first 8 cast none." },
   { code: "scene.matte_unused", severity: "warning", foundBy: "render", meaning: "A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0." },
+  { code: "scene.path_tracing_unavailable", severity: "warning", foundBy: "render", meaning: "A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized." },
+  { code: "scene.denoiser_unavailable", severity: "warning", foundBy: "render", meaning: "A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays." },
   { code: "scene.model_primitives_skipped", severity: "warning", foundBy: "render", meaning: "A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn." },
   { code: "scene.model_variant_unknown", severity: "warning", foundBy: "render", meaning: "A `model_3d`'s `variant` names a material variant its model lacks, so it shows its default materials." },
   { code: "media.color_unsupported", severity: "warning", foundBy: "render", meaning: "A video's colour tags name a transfer or primaries the engine doesn't convert, so it renders as SDR or BT.709 in their place, or an image's ICC profile can't be honoured, so it renders as sRGB." },
@@ -199,6 +207,7 @@ export const diagnosticCodes = [
   { code: "render.ambiguous_node_frame", severity: "error", foundBy: "render", meaning: "A node's param was asked for at a frame at which the node is evaluated at several frames of its own, through clips with different timing, a time remap or a motion blur." },
   { code: "render.invalid_output_type", severity: "error", foundBy: "render", meaning: "A node's output had the wrong type for its reader." },
   { code: "render.gpu", severity: "error", foundBy: "render", meaning: "The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed." },
+  { code: "render.out_of_memory", severity: "error", foundBy: "render", meaning: "The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once." },
   { code: "render.limit", severity: "error", foundBy: "render", meaning: "The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit." },
   { code: "render.internal", severity: "error", foundBy: "render", meaning: "The engine, or a host's resolver or render target, broke a contract the render relies on, such as a poisoned lock or a stale recorded frame uploaded. Not the composition's fault. Trying again helps only for fonts that kept loading, which stay loaded for the next render." },
   { code: "render.too_deeply_nested", severity: "error", foundBy: "check, render", meaning: "A node is more than 48 nodes deep, counting through clips. Flatten the chain: put many layers in one `multimerge` instead of chaining `merge`s, and combine consecutive transforms or adjustments." },

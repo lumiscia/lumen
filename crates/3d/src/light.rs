@@ -1,4 +1,4 @@
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightKind {
@@ -10,6 +10,9 @@ pub enum LightKind {
     Spot,
     /// Lights every surface from all around, fully from above and at 35% from below.
     Ambient,
+    /// A rectangle centred on its position, its sides along the light's X and Y, shining from
+    /// its -Z face.
+    Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,7 +23,11 @@ pub struct Light {
     pub position: Vec3,
     /// The direction the light travels, unit length.
     pub direction: Vec3,
-    /// Distance past which a point or spot light has no effect; 0 is unlimited.
+    /// The light's +X axis, unit length and square to `direction`.
+    pub right: Vec3,
+    /// A rectangular light's width along `right` and height across it.
+    pub size: Vec2,
+    /// Distance past which a point, spot or rect light has no effect; 0 is unlimited.
     pub range: f32,
     /// Cosines of the angles from a spot light's axis where its cone ends and where it starts
     /// fading out.
@@ -54,13 +61,16 @@ impl Light {
         spot_softness: f32,
     ) -> Self {
         let half = (spot_angle.clamp(0.0, 179.0) * 0.5).to_radians();
+        let direction = world
+            .transform_vector3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z);
         Self {
             kind,
             radiance: radiance.max(Vec3::ZERO),
             position: world.transform_point3(Vec3::ZERO),
-            direction: world
-                .transform_vector3(Vec3::NEG_Z)
-                .normalize_or(Vec3::NEG_Z),
+            direction,
+            right: square_to(world.transform_vector3(Vec3::X), direction),
+            size: Vec2::ZERO,
             range: range.max(0.0),
             cos_outer: half.cos(),
             cos_inner: (half * (1.0 - spot_softness.clamp(0.0, 1.0))).cos(),
@@ -72,14 +82,31 @@ impl Light {
 impl Light {
     /// The light moved by `world`.
     pub fn placed(self, world: &Mat4) -> Self {
+        let direction = world
+            .transform_vector3(self.direction)
+            .normalize_or(Vec3::NEG_Z);
         Self {
             position: world.transform_point3(self.position),
-            direction: world
-                .transform_vector3(self.direction)
-                .normalize_or(Vec3::NEG_Z),
+            direction,
+            right: square_to(world.transform_vector3(self.right), direction),
             ..self
         }
     }
+
+    /// Half a rectangular light's width along its +X, and half its height along its +Y, which
+    /// with its -Z make a right-handed frame.
+    pub fn half_sides(&self) -> [Vec3; 2] {
+        let up = (-self.direction).cross(self.right);
+        [self.right * self.size.x * 0.5, up * self.size.y * 0.5]
+    }
+}
+
+/// `axis` made square to `direction` and unit length, or any such axis where it has none of its
+/// own.
+fn square_to(axis: Vec3, direction: Vec3) -> Vec3 {
+    (axis - direction * axis.dot(direction))
+        .try_normalize()
+        .unwrap_or_else(|| direction.any_orthonormal_vector())
 }
 
 /// How a scene is lit: the lights that shine from somewhere, and the ambient light from all
@@ -101,6 +128,8 @@ impl Lighting {
                 radiance: Vec3::splat(3.0),
                 position: Vec3::ZERO,
                 direction: Vec3::new(0.4, -0.8, -0.45).normalize(),
+                right: Vec3::X,
+                size: Vec2::ZERO,
                 range: 0.0,
                 cos_outer: 0.0,
                 cos_inner: 0.0,

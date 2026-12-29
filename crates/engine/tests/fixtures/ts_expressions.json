@@ -169,6 +169,7 @@
     "media_height": { "expression": "=media_height('intro.mp4')" },
     "media_fps": { "expression": "=media_fps('intro.mp4')" },
     "media_frames": { "expression": "=media_frames('intro.mp4')" },
+    "audio_level": { "expression": "=audio_level('song.mp3', (time - 2), 30, 150)", "expected": 0 },
     "issue_position": { "expression": "=(vec2(160, 900) + rise(570))", "expected": [160, 960] },
     "issue_opacity": { "expression": "=tween(0, 1, 1.5s, 300ms, 'out_expo')", "expected": 0 },
     "nested_function": { "expression": "=bob(100, vec2(5, 0))", "expected": [5, 60] },

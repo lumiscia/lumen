@@ -486,7 +486,8 @@ fn walk_nodes<'a>(
 }
 
 /// Calls `f` with each asset `expression` reads the metadata of as a literal, each `media_*`
-/// call whose argument names no asset, and, when `at` is a node's param, each font family a
+/// call whose argument names no asset, each source an `audio_level` call reads the sound of,
+/// and, when `at` is a node's param, each font family a
 /// `text_width` or `text_height` call measures in as a literal. A call reading an asset prop of
 /// `props`, the template's, is left to the clips that bind it.
 fn visit_reads(
@@ -512,6 +513,15 @@ fn visit_reads(
                     details: argument.problem(*builtin, props.is_some()),
                 }),
             }
+        } else if *builtin == BuiltinFn::AudioLevel
+            && let Some(ExprNode::Literal(ExpressionValue::String(source))) = args.first()
+        {
+            f(Found::Media {
+                source,
+                kinds: vec![AssetKind::Audio],
+                at: at.clone(),
+                prop: None,
+            });
         } else if let (BuiltinFn::TextWidth | BuiltinFn::TextHeight, MediaLocation::Node(at)) =
             (builtin, at)
             && let Some(ExprNode::Literal(ExpressionValue::String(family))) = args.get(3)

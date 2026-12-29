@@ -3,7 +3,7 @@ import { describe, expect, test } from "vitest";
 import { Composition } from "../src/composition.js";
 import { frame, rgb, time } from "../src/expression.js";
 import { nodes as n } from "../src/nodes.js";
-import { wgslShader } from "../src/shader.js";
+import { surfaceShader, wgslShader } from "../src/shader.js";
 import { defineComposition } from "../src/template.js";
 
 const body = `diagnostic(off, derivative_uniformity);
@@ -191,5 +191,51 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     const composition = new Composition();
     composition.addNode({ id: 1, type: "wgsl_shader", params: { shader: "shader:missing" } });
     expect(() => composition.toJSON()).toThrow("Node `1` uses shader `missing`");
+  });
+});
+
+describe("surfaceShader", () => {
+  test("appends an unbound uniform struct and makes named materials", () => {
+    const shader = `fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.emissive = uniforms.glow * uniforms.strength;
+    return out;
+}`;
+    const glow = surfaceShader({
+      name: "glow",
+      uniforms: { glow: "vec3<f32>", strength: "f32" },
+      shader,
+    });
+    expect(glow.source).toBe(`${shader}
+
+struct Uniforms {
+    glow: vec3<f32>,
+    strength: f32,
+}
+var<uniform> uniforms: Uniforms;
+`);
+
+    const composition = new Composition();
+    composition.addNode({
+      ...glow.material({ glow: "#ff8800", strength: time }, { params: { roughness: 0.2 } }),
+      id: 2,
+    });
+    const json = composition.toJSON();
+    expect(json.shaders).toEqual({ glow: glow.source });
+    expect(json.nodes).toEqual([
+      {
+        id: 2,
+        type: "material_3d",
+        params: {
+          roughness: 0.2,
+          shader: "shader:glow",
+          uniforms: { glow: "#ff8800", strength: "=time" },
+        },
+      },
+    ]);
+
+    const missing = new Composition();
+    missing.addNode({ id: 1, type: "material_3d", params: { shader: "shader:glow" } });
+    expect(() => missing.toJSON()).toThrow("Node `1` uses shader `glow`");
   });
 });

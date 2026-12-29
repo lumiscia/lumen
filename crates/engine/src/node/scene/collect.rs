@@ -16,13 +16,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use foldhash::HashMap;
-use lumen_3d::glam::{Mat4, Vec3};
+use lumen_3d::glam::{Mat4, Vec2, Vec3};
 use lumen_3d::model::{
     Material, Model, ModelError, ModelScene, Playback, Reach, SkinBounds, Texture,
 };
 use lumen_3d::{
     Blending, Bounds, BoxFace, Camera, Light, LightKind, MAX_SCENE_NODES, Maps, Mesh, Object,
-    Primitive, Projector, Scene, Shadow, Surface, Transform,
+    Primitive, Projector, RasterMaps, Scene, Shadow, Surface, Transform,
 };
 use lumen_gpu::{BufRef, Recorder, TexRef, wgpu};
 
@@ -30,13 +30,14 @@ use super::{
     Light3dKind, Material3dParams, MaterialAlphaMode, MatteNames, Model3d,
     PROJECTOR_WITHOUT_TEXTURE, Placement3d, Pose3d, Shape3d, Shape3dKind,
 };
-use crate::composition::SceneId;
+use crate::composition::{BlendSpace, SceneId};
 use crate::error::{LumenError, MediaError, MediaFailure, RenderError};
 use crate::gpu::evictions;
 use crate::gpu::frame_graph::{FrameCx, Raster};
 use crate::gpu::render_scale::device_rect;
 use crate::media::{AssetKind, FileKind, FileResolver, MediaIdentity};
 use crate::node::processing::RasterSampling;
+use crate::node::processing::wgsl_shader::SharedShader;
 use crate::node::{
     DelegateEvalContext, DelegateEvaluable, Node, NodeId, NodeKind, OutputRef, required_input,
 };
@@ -47,6 +48,8 @@ const MAX_SCENE_JOINTS: usize = 1 << 16;
 const MAX_SCENE_WEIGHTS: usize = 1 << 20;
 /// The shortest a directional light's shadows reach from the camera.
 const MIN_SHADOW_DISTANCE: f32 = 0.01;
+/// The narrowest a rect light's sides get, so that its intensity spreads over some area.
+const MIN_RECT_SIDE: f32 = 1e-3;
 
 /// A mesh's vertices and indices on the GPU, which the scene shader pulls vertices from, and what
 /// else a model's vertices hold, in 32-bit words: a skinned one's joints and weights from the
@@ -62,14 +65,22 @@ pub(crate) struct GpuMesh {
 }
 
 pub(crate) fn storage_buffer(rec: &mut Recorder, label: &str, contents: &[u8]) -> BufRef {
-    let buffer = wgpu::util::DeviceExt::create_buffer_init(
-        rec.device(),
-        &wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage: wgpu::BufferUsages::STORAGE,
-        },
-    );
+    let size = contents
+        .len()
+        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+    let buffer = rec.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as u64,
+        usage: rec.mesh_usage(),
+        mapped_at_creation: size > 0,
+    });
+    // A buffer the GPU had no memory for doesn't map, and fails the frame when it is submitted.
+    if size > 0 {
+        if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
+            mapped.slice(..contents.len()).copy_from_slice(contents);
+        }
+        buffer.unmap();
+    }
     rec.adopt_buffer(Arc::new(buffer))
 }
 
@@ -129,6 +140,8 @@ pub(crate) struct SceneCache {
     pub(super) environments: super::environment::EnvironmentCache,
     pub(super) texts: super::text_mesh::TextMeshes,
     pub(super) solids: super::solid_mesh::SolidMeshes,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) traced: super::render::path::TracedFrames,
 }
 
 impl SceneCache {
@@ -148,6 +161,8 @@ impl SceneCache {
         self.environments.release(rec);
         self.texts.release(rec);
         self.solids.release(rec);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.traced.release(rec);
     }
 
     /// The bytes of models, environment maps and extruded meshes held, which are those of text,
@@ -720,6 +735,7 @@ fn model_surface(
         nearest: false,
         // Reading checked that every map names one of the model's textures.
         maps: material.maps.map(|&texture| textures[texture]),
+        raster_maps: RasterMaps::default(),
         map_uvs: material.map_uvs,
         vertex_colors: primitive.vertex_colors,
         metallic: material.metallic,
@@ -737,6 +753,7 @@ fn model_surface(
         receive_shadows: params.receive_shadows,
         unlit_shadows: 0.0,
         shadow_catcher: false,
+        shader: None,
     }
 }
 
@@ -797,6 +814,7 @@ fn solid_object(
         part: None,
         instanced: None,
         matte: None,
+        copy: None,
     };
     (object, Extent::Local(local))
 }
@@ -887,6 +905,15 @@ struct PosedSkin {
     weight: f32,
 }
 
+/// A material's surface shader with its uniform values at the frame, which the objects it draws
+/// share.
+#[derive(Clone)]
+pub(crate) struct SurfaceShader {
+    pub(super) material: NodeId,
+    pub(super) shader: Arc<SharedShader>,
+    pub(super) uniforms: Vec<u8>,
+}
+
 /// The scene a `render_3d` draws, as far as its nodes have been walked.
 #[derive(Clone)]
 pub(crate) struct Collected {
@@ -912,6 +939,8 @@ pub(crate) struct Collected {
     pub(super) rasters: Vec<(OutputRef, Raster)>,
     /// The mesh of image planes, once the scene has one.
     pub(super) quad: Option<GpuMesh>,
+    /// The surface shaders that surfaces' `shader` indices name.
+    pub(super) shaders: Vec<SurfaceShader>,
     /// How many `instance_3d` nodes hold the scene being collected.
     nesting: u32,
     /// The most objects an `instance_3d` may bring the scene to, which is what the nodes holding it
@@ -941,6 +970,7 @@ impl Collected {
             indices: 0,
             rasters: Vec::new(),
             quad: None,
+            shaders: Vec::new(),
             nesting: 0,
             instance_room: MAX_SCENE_NODES,
             mattes,
@@ -953,14 +983,23 @@ impl Collected {
     }
 
     /// An empty scene for a node of this one to collect its input scene into, giving the objects
-    /// that name no matte `matte`.
-    pub(super) fn nested(&self, matte: Option<u8>) -> Self {
+    /// that name no matte `matte`. It takes this scene's surface shaders, so their indices stay
+    /// the scene's, and [`Self::rejoin`] gives them back.
+    pub(super) fn nested(&mut self, matte: Option<u8>) -> Self {
         let mut inner = Self::new(self.render_id, self.within.scene, self.mattes.clone());
+        inner.shaders = std::mem::take(&mut self.shaders);
         inner.reached = self.reached;
         inner.nesting = self.nesting + 1;
         inner.inherited_matte = matte;
         inner.within = self.within.clone();
         inner
+    }
+
+    /// Takes back what `inner`, which [`Self::nested`] made, counted and gathered of the whole
+    /// scene's.
+    pub(super) fn rejoin(&mut self, inner: &mut Self) {
+        self.reached = inner.reached;
+        self.shaders = std::mem::take(&mut inner.shaders);
     }
 
     /// The names of the render's mattes that no object takes.
@@ -1023,7 +1062,7 @@ impl Collected {
     }
 
     /// The surface `material`, wired into `object` and evaluated to `params`, gives it, with the
-    /// material's texture as `shows` allows; a texture it can't show fails.
+    /// material's texture and maps as `shows` allows; a texture or map it can't show fails.
     fn wired_surface<N: crate::node::JsonNode>(
         &mut self,
         cx: &mut FrameCx<'_>,
@@ -1034,46 +1073,122 @@ impl Collected {
     ) -> crate::Result<Surface<TexRef>> {
         let material_id = material.id;
         let mut surface = surface::<super::Material3d>(material_id, params)?;
-        let Some(texture) = material.texture else {
-            if material.projector.is_some() {
-                return Err(RenderError::evaluating::<super::Material3d>(
-                    material_id,
-                    PROJECTOR_WITHOUT_TEXTURE,
-                )
-                .into());
-            }
-            return Ok(surface);
-        };
+        if material.texture.is_none() && material.projector.is_some() {
+            return Err(RenderError::evaluating::<super::Material3d>(
+                material_id,
+                PROJECTOR_WITHOUT_TEXTURE,
+            )
+            .into());
+        }
+        let texture = material.texture.map(|_| "texture");
+        // Maps read the object's own texture coordinates, which a projector doesn't give it.
+        let map = material
+            .maps()
+            .into_iter()
+            .find_map(|(name, map)| map.map(|_| name));
         let refused = match (shows, material.projector) {
-            (Shows::Source, _) => Some(format!(
-                "{} shows its `source`, so it can't show the `texture` of material_3d node \
-                 {material_id}",
-                N::KIND
-            )),
-            (Shows::Projected, None) => Some(format!(
+            (Shows::Source, _) => texture.or(map).map(|input| {
+                format!(
+                    "{} shows its `source`, so it can't show the `{input}` of material_3d node \
+                     {material_id}",
+                    N::KIND
+                )
+            }),
+            (Shows::Projected, None) if texture.is_some() => Some(format!(
                 "{} can't show the `texture` of material_3d node {material_id}; only a shape_3d \
                  or a model_3d shows one, or any object when the material has a `projector`",
                 N::KIND
             )),
-            _ => None,
+            (Shows::Projected, _) => map.map(|input| {
+                format!(
+                    "{} can't show the `{input}` of material_3d node {material_id}; only a \
+                     shape_3d or a model_3d shows one",
+                    N::KIND
+                )
+            }),
+            (Shows::Texture, _) => None,
         };
         if let Some(details) = refused {
             return Err(RenderError::evaluating::<N>(object, details).into());
         }
-        let raster = cx.input_native(texture)?;
-        self.rasters.push((texture, raster));
-        surface.texture = Some(raster.tex);
-        surface.nearest = params.sampling == RasterSampling::Nearest;
-        if let Some(projector) = material.projector {
-            surface.projector = Some(projector_of::<super::Material3d>(
-                cx,
+        if let Some(texture) = material.texture {
+            let raster = self.raster_input(cx, texture)?;
+            surface.texture = Some(raster.tex);
+            if let Some(projector) = material.projector {
+                surface.projector = Some(projector_of::<super::Material3d>(
+                    cx,
+                    material_id,
+                    projector,
+                    params.projector_occlusion,
+                    &raster,
+                )?);
+            }
+        }
+        if !params.unlit {
+            let mut map = |input: Option<OutputRef>| {
+                input
+                    .map(|input| self.raster_input(cx, input).map(|raster| raster.tex))
+                    .transpose()
+            };
+            surface.raster_maps = RasterMaps {
+                roughness: map(material.roughness_map)?,
+                metallic: map(material.metallic_map)?,
+                normal: map(material.normal_map)?,
+            };
+            surface.normal_scale = params.normal_scale as f32;
+        }
+        surface.nearest = params.sampling == RasterSampling::Nearest
+            && (surface.texture.is_some() || surface.raster_maps != RasterMaps::default());
+        if let Some(shader) = &material.shared {
+            if params.shadow_catcher {
+                return Err(RenderError::evaluating::<super::Material3d>(
+                    material_id,
+                    super::SHADED_CATCHER,
+                )
+                .into());
+            }
+            let uniforms = shader.interface().uniform_bytes(
                 material_id,
-                projector,
-                params.projector_occlusion,
-                &raster,
-            )?);
+                &params.uniforms,
+                &cx.expr(),
+                BlendSpace::Linear,
+            )?;
+            surface.shader = Some(self.surface_shader(material_id, shader, uniforms));
         }
         Ok(surface)
+    }
+
+    /// The index of `shader` with `uniforms` among the scene's surface shaders, added if it is
+    /// new, so the objects of one material share it.
+    fn surface_shader(
+        &mut self,
+        material: NodeId,
+        shader: &Arc<SharedShader>,
+        uniforms: Vec<u8>,
+    ) -> u32 {
+        let index = match self
+            .shaders
+            .iter()
+            .position(|known| known.shader.id() == shader.id() && known.uniforms == uniforms)
+        {
+            Some(index) => index,
+            None => {
+                self.shaders.push(SurfaceShader {
+                    material,
+                    shader: shader.clone(),
+                    uniforms,
+                });
+                self.shaders.len() - 1
+            }
+        };
+        index as u32
+    }
+
+    /// The raster wired into `input`, kept among those the scene shows.
+    fn raster_input(&mut self, cx: &mut FrameCx<'_>, input: OutputRef) -> crate::Result<Raster> {
+        let raster = cx.input_native(input)?;
+        self.rasters.push((input, raster));
+        Ok(raster)
     }
 
     /// Adds `object` once for each of `runs`, drawing the indices the run covers with the run's
@@ -1321,6 +1436,7 @@ impl Collected {
                     part: None,
                     instanced: None,
                     matte: None,
+                    copy: None,
                 };
                 let extent = Extent::Local(UNIT_BOUNDS);
                 match faces {
@@ -1366,6 +1482,7 @@ impl Collected {
                         part: None,
                         instanced: None,
                         matte: None,
+                        copy: None,
                     };
                     match text.side_material {
                         None => self.push(node_id, object, Extent::Local(local)),
@@ -1501,6 +1618,7 @@ impl Collected {
                         part,
                         instanced: None,
                         matte: None,
+                        copy: None,
                     },
                     Extent::Local(local),
                 );
@@ -1518,20 +1636,31 @@ impl Collected {
             NodeKind::Light3d(light) => {
                 let params = light.params.eval(&ctx)?;
                 let [r, g, b, _] = linear_color(params.color);
+                let kind = match params.light {
+                    Light3dKind::Directional => LightKind::Directional,
+                    Light3dKind::Point => LightKind::Point,
+                    Light3dKind::Spot => LightKind::Spot,
+                    Light3dKind::Ambient => LightKind::Ambient,
+                    Light3dKind::Rect => LightKind::Rect,
+                };
+                let size = Vec2::new(params.width as f32, params.height as f32)
+                    .max(Vec2::splat(MIN_RECT_SIDE));
+                // A rect light's intensity is spread over its area.
+                let area = if kind == LightKind::Rect {
+                    size.x * size.y
+                } else {
+                    1.0
+                };
                 let light = Light::new(
-                    match params.light {
-                        Light3dKind::Directional => LightKind::Directional,
-                        Light3dKind::Point => LightKind::Point,
-                        Light3dKind::Spot => LightKind::Spot,
-                        Light3dKind::Ambient => LightKind::Ambient,
-                    },
-                    Vec3::new(r, g, b) * params.intensity as f32,
+                    kind,
+                    Vec3::new(r, g, b) * params.intensity as f32 / area,
                     parent * pose(&params.pose).matrix(),
                     params.range as f32,
                     params.spot_angle as f32,
                     params.spot_softness as f32,
                 );
                 self.scene.lights.push(Light {
+                    size,
                     shadow: params.cast_shadows.then(|| Shadow {
                         softness: (params.shadow_softness as f32).max(0.0),
                         distance: (params.shadow_distance as f32).max(MIN_SHADOW_DISTANCE),
@@ -1769,6 +1898,7 @@ impl Collected {
                     part: None,
                     instanced: None,
                     matte: None,
+                    copy: None,
                 },
                 extent,
             );

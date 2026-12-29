@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path, sync::MutexGuard};
 
-use crate::composition::Composition;
+use crate::{composition::Composition, media::MediaStore as _};
 use lumen_ffmpeg::{
     AudioRangeReader, DecodeMode, DecodedVideoFrame, EncoderQuality, InputContext, VideoDecoder,
     VideoDecoderConfig, VideoEncoderChoice, YuvVideoFrame,
@@ -617,7 +617,7 @@ fn rendering_to_a_path_replaces_an_earlier_file_with_the_decodable_output() {
     fs::write(&path, b"earlier").unwrap();
     let options = setup.options(image_format(OutputFormat::Png, range(Some(2), None)));
     let written = render_project_to_path(&ramp(false), &options, &path, &mut |_| {}).unwrap();
-    assert_eq!(written, OutputFormat::Png);
+    assert_eq!(written.format, OutputFormat::Png);
     let png =
         image::load_from_memory_with_format(&fs::read(&path).unwrap(), image::ImageFormat::Png)
             .unwrap();
@@ -1215,6 +1215,51 @@ fn a_session_renders_what_single_renders_do_and_builds_programs_once() {
     assert!(setup.nothing_left_behind());
 }
 
+/// Runs on lavapipe, which reports a memory budget where wgpu ignores AMD's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_render_past_the_memory_limit_fails_and_releases_its_renderer() {
+    let setup = Setup::new();
+    let settings = |percent| lumen_gpu::GpuSettings {
+        force_fallback_adapter: true,
+        memory_limit_percent: Some(percent),
+        ..Default::default()
+    };
+    let render = |session: &mut RenderSession, side: u32, output: RenderOutput| {
+        let composition = parse_composition(&json!({
+            "timeline": { "fps": FPS, "duration_frames": 2 },
+            "render_settings": { "width": side, "height": side },
+            "nodes": [
+                { "id": 1, "type": "background", "params": { "paint": [255, 0, 0, 255], "width": side, "height": side } },
+                { "id": 2, "type": "media_output" }
+            ],
+            "connections": [{ "from_node": 1, "from_port": "output", "to_node": 2, "to_port": "source" }]
+        }))
+        .unwrap();
+        session.render(&composition, &setup.options(output), &mut |_| {})
+    };
+    let png = || RenderOutput::of(OutputFormat::Png);
+    if pollster::block_on(lumen_gpu::Renderer::new_with_settings(&settings(100))).is_err() {
+        return;
+    }
+
+    let mut full = RenderSession::new(settings(1));
+    // Lavapipe counts all the memory the machine uses, which is more than 1% of it.
+    let error = render(&mut full, 16, png()).unwrap_err();
+    assert_eq!(error.code().as_str(), "render.out_of_memory", "{error:?}");
+
+    let mut session = (2..=100)
+        .map(|percent| RenderSession::new(settings(percent)))
+        .find_map(|mut session| render(&mut session, 16, png()).is_ok().then_some(session))
+        .expect("the machine has memory for a small render");
+    for output in [png(), video(FrameRange::default())] {
+        let error = render(&mut session, 12_288, output).unwrap_err();
+        assert_eq!(error.code().as_str(), "render.out_of_memory", "{error:?}");
+        assert!(!error.retryable());
+        assert!(!session.is_open());
+    }
+}
+
 #[test]
 fn a_session_reads_media_again_and_releases_its_renderer_when_a_render_fails() {
     let setup = Setup::new();
@@ -1490,4 +1535,48 @@ fn audio_stops_with_a_video_that_fails_or_is_cancelled() {
         run(&an_hour_with_audio("still.png"), Some(3)),
         (ErrorCode::Cancelled, true)
     );
+}
+
+#[test]
+fn a_range_reads_the_levels_a_full_render_reads() {
+    let setup = Setup::new();
+    let composition = parse_composition(&json!({
+        "timeline": { "fps": FPS, "duration_frames": FRAMES },
+        "render_settings": { "width": 16, "height": 16 },
+        "assets": { "voice.wav": "audio" },
+        "nodes": [
+            { "id": 1, "type": "background", "params": {
+                "paint": "=rgb(255 * audio_level('voice.wav'), 0, 0)"
+            } },
+            { "id": 2, "type": "media_output" }
+        ],
+        "connections": [{ "from_node": 1, "from_port": "output", "to_node": 2, "to_port": "source" }]
+    }))
+    .unwrap();
+    let frames = |start, end| {
+        let zip = setup.render(
+            &composition,
+            image_format(OutputFormat::PngSequence, range(Some(start), Some(end))),
+        );
+        read_zip(&zip)
+            .into_iter()
+            .map(|(_, png)| png)
+            .collect::<Vec<_>>()
+    };
+    let full = frames(0, FRAMES);
+    assert_eq!(frames(40, 44), full[40..44]);
+    // The voice ramps up over three seconds, so its level does too, to its loudest at the end.
+    let red = |frame: usize| {
+        let png = image::load_from_memory_with_format(&full[frame], image::ImageFormat::Png);
+        png.unwrap().to_rgba8().get_pixel(8, 8).0[0]
+    };
+    let reds: Vec<_> = [12, 36, 60, 71].map(red).into();
+    assert!(reds.is_sorted() && reds[3] >= 250, "{reds:?}");
+
+    // Analysing a sound ends as soon as the render is cancelled.
+    let mut store = LocalMediaStore::new(setup.media.path().into(), &RenderConfig::default());
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    store.analyse_levels(&composition, &cancel).unwrap();
+    assert!(store.audio_levels("voice.wav").is_none());
 }

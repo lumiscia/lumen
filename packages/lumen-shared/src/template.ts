@@ -47,6 +47,7 @@ import type {
   RootDefinitionOptions,
   SourceOutput,
   TemplateOutput,
+  TemplateTimelineInput,
 } from "./types.js";
 
 /**
@@ -103,27 +104,45 @@ export function defineComposition<
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = Record<never, never>,
   const TDefinitions extends readonly AnyCompositionDefinition[] = readonly [],
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
 >(
-  options: RootDefinitionOptions<TProps, TSource, TAssets, TDefinitions>,
-): CompositionDefinition<TProps, SourceOutput<TSource>, TAssets & DefinitionAssets<TDefinitions>>;
+  options: RootDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>,
+): CompositionDefinition<
+  TProps,
+  SourceOutput<TSource>,
+  TAssets & DefinitionAssets<TDefinitions>,
+  TTimeline
+>;
 export function defineComposition<
   TProps extends PropDeclarations = Record<never, never>,
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = Record<never, never>,
   const TDefinitions extends readonly AnyCompositionDefinition[] = readonly [],
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
 >(
-  options: CompositionDefinitionOptions<TProps, TSource, TAssets, TDefinitions>,
-): CompositionDefinition<TProps, SourceOutput<TSource>, TAssets & DefinitionAssets<TDefinitions>>;
+  options: CompositionDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>,
+): CompositionDefinition<
+  TProps,
+  SourceOutput<TSource>,
+  TAssets & DefinitionAssets<TDefinitions>,
+  TTimeline
+>;
 export function defineComposition<
   TProps extends PropDeclarations,
   TSource extends NodeSource<TemplateOutput>,
   TAssets extends AssetRefRecord,
   const TDefinitions extends readonly AnyCompositionDefinition[],
+  TTimeline extends TemplateTimelineInput | undefined,
 >(
   options:
-    | CompositionDefinitionOptions<TProps, TSource, TAssets, TDefinitions>
-    | RootDefinitionOptions<TProps, TSource, TAssets, TDefinitions>,
-): CompositionDefinition<TProps, SourceOutput<TSource>, TAssets & DefinitionAssets<TDefinitions>> {
+    | CompositionDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>
+    | RootDefinitionOptions<TProps, TSource, TAssets, TDefinitions, TTimeline>,
+): CompositionDefinition<
+  TProps,
+  SourceOutput<TSource>,
+  TAssets & DefinitionAssets<TDefinitions>,
+  TTimeline
+> {
   const { name, compositions = [] } = options;
   const label = `\`timeline\` of composition \`${name}\``;
   const duration = options.timeline?.duration_frames ?? options.timeline?.duration_seconds;
@@ -247,7 +266,8 @@ export function defineComposition<
   }) as unknown as CompositionDefinition<
     TProps,
     SourceOutput<TSource>,
-    TAssets & DefinitionAssets<TDefinitions>
+    TAssets & DefinitionAssets<TDefinitions>,
+    TTimeline
   >;
   recordDefinition(definition, composition);
   return definition;

@@ -95,6 +95,7 @@ impl Renderer {
                 &wgpu::DeviceDescriptor {
                     required_limits: limits,
                     required_features,
+                    experimental_features: crate::renderer::experimental_features(),
                     ..Default::default()
                 },
             )
@@ -114,10 +115,7 @@ impl Renderer {
                 queue_families,
             }
         };
-        Ok((
-            Self::from_device_with_adapter_info(device, queue, Some(adapter_info)),
-            video,
-        ))
+        Ok((Self::from_opened_device(device, queue, adapter_info), video))
     }
 }
 

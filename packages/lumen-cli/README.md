@@ -36,16 +36,27 @@ bun composition.ts
 deno run -A composition.ts
 ```
 
-A composition is JSON, or anything with `toJSON()`. `render` and `preview` need `output`, and the other options are the flags of the same name in camelCase: `frames`, `frame`, `mediaRoot`, `assets`, `fontDir`, `maxTextGlyphs`, `codec`, `quality`, `qualityConfig`, `bitDepth`, `alpha`, `encoder`, `bitrate`, `crf`, `qp`, `preset`, `jpegQuality`, `scale` and `profileNodes` for `render`, and `count`, `columns`, `width`, `frames`, `mediaRoot`, `assets`, `fontDir` and `maxTextGlyphs` for `preview`. `check` takes `mediaRoot`, `assets` and `fontDir`. `codec`, `quality`, `bitDepth`, `alpha` and `scale` are a `RenderConfig`, the settings `@lumiscia/lumen-sdk`'s `render` takes too, so `render(composition, { ...config, output: "out.mp4" })` renders what the API renders with the same `config`. `render` and `preview` resolve with `{ output, files }`, and `check` resolves with the report whether or not the composition has errors.
+A composition is JSON, or anything with `toJSON()`. `render` and `preview` need `output`, and the other options are the flags of the same name in camelCase: `frames`, `frame`, `mediaRoot`, `assets`, `fontDir`, `maxTextGlyphs`, `codec`, `quality`, `qualityConfig`, `bitDepth`, `alpha`, `encoder`, `bitrate`, `crf`, `qp`, `preset`, `jpegQuality`, `scale` and `profileNodes` for `render`, and `count`, `columns`, `width`, `frames`, `mediaRoot`, `assets`, `fontDir` and `maxTextGlyphs` for `preview`. `check` takes `mediaRoot`, `assets` and `fontDir`. `codec`, `quality`, `bitDepth`, `alpha` and `scale` are a `RenderConfig`, the settings `@lumiscia/lumen-sdk`'s `render` takes too, so `render(composition, { ...config, output: "out.mp4" })` renders what the API renders with the same `config`. `render` and `preview` resolve with `{ output, files, diagnostics }`, and `check` resolves with the report whether or not the composition has errors.
 
-`files` lists every file written: the output itself for a video, image or contact sheet, and one path per frame for a `%d` sequence. `lumen`'s progress and warnings go to this process's stdout and stderr, as they do on the command line, and `quiet: true` hides them. `signal` stops `lumen` when it aborts. Ctrl-C in a terminal reaches `lumen` as well as the script, but a signal sent to the script alone, as a supervisor does, does not: pass a `signal` and abort it from your own handler to stop a render with the script. A render that is stopped stops before its next frame, removes the unfinished `.lumen-*.partial` file it was writing and keeps any earlier file at the output. On Windows, where `lumen` is ended at once, the partial file is left beside the output. A run that fails rejects with a `LumenCliError`, which holds `exitCode`, `signal` and the end of `stderr`:
+`diagnostics` lists what the render warned of, each with a stable `code`, such as `font.fallback` for a font that wasn't found:
+
+```ts
+const { diagnostics } = await render(composition, { output: "out.mp4" });
+if (diagnostics.some(({ code }) => code === "font.fallback")) {
+  throw new Error("a font is missing");
+}
+```
+
+`files` lists every file written: the output itself for a video, image or contact sheet, and one path per frame for a `%d` sequence. `lumen`'s progress and warnings go to this process's stdout and stderr, as they do on the command line, and `quiet: true` hides them. `signal` stops `lumen` when it aborts. Ctrl-C in a terminal reaches `lumen` as well as the script, but a signal sent to the script alone, as a supervisor does, does not: pass a `signal` and abort it from your own handler to stop a render with the script. A render that is stopped stops before its next frame, removes the unfinished `.lumen-*.partial` file it was writing and keeps any earlier file at the output. On Windows, where `lumen` is ended at once, the partial file is left beside the output. A run that fails rejects with a `LumenCliError`, which holds a stable `code`, such as `media.not_found`, each error in `diagnostics`, `exitCode`, `signal` and the end of `stderr`. `code` is `undefined` when `lumen` gave none, as for a flag it doesn't take, and `cli.not_installed` or `cli.not_started` when there was no `lumen` to run:
 
 ```ts
 try {
   await render(composition, { output: "out.mp4", quiet: true });
 } catch (error) {
-  if (error instanceof LumenCliError) {
-    console.error(error.exitCode, error.stderr);
+  if (error instanceof LumenCliError && error.code === "media.not_found") {
+    console.error("upload the missing media first:", error.diagnostics[0]?.message);
+  } else {
+    throw error;
   }
 }
 ```

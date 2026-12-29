@@ -437,6 +437,7 @@ fn spawn_render_task(
                         content_type: completed.format.content_type(),
                         extension: completed.format.extension(),
                         render_ms: completed.render_ms,
+                        diagnostics: completed.diagnostics,
                     },
                 },
             ),

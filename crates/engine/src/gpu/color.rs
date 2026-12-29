@@ -39,6 +39,16 @@ impl BlendSpace {
         }
     }
 
+    /// [`Self::pipeline_overrides`] with the scene shader's `RECT_LIGHTS` on, which the programs
+    /// of scenes with rect lights are built with.
+    #[cfg(feature = "3d")]
+    pub(crate) fn rect_light_overrides(self) -> lumen_gpu::PipelineOverrides {
+        match self {
+            Self::Linear => &[("RECT_LIGHTS", 1.0)],
+            Self::Srgb => &[("LUMEN_SRGB_WORKING", 1.0), ("RECT_LIGHTS", 1.0)],
+        }
+    }
+
     /// An sRGB-encoded channel as the working space holds it.
     pub(crate) fn working_channel(self, encoded: f32) -> f32 {
         match self {

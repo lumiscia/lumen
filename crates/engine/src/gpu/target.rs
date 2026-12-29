@@ -56,9 +56,7 @@ impl GpuCompositionRenderer {
     fn from_vulkan_video(
         created: anyhow::Result<(lumen_gpu::Renderer, lumen_gpu::VulkanVideoDevice)>,
     ) -> crate::Result<(Self, VulkanDevice)> {
-        let (renderer, video) = created.map_err(|error| RenderError::Gpu {
-            details: format!("{error:#}"),
-        })?;
+        let (renderer, video) = created.map_err(super::renderer::open_failed)?;
         let desc = VulkanDeviceDesc {
             get_instance_proc_addr: video.get_instance_proc_addr,
             instance: video.instance,

@@ -36,12 +36,12 @@ pub use crate::gpu::NodeTiming;
 pub use error::{Error, ErrorCode};
 pub use fonts::{FONT_DIR_ENV, FontCatalog, ResolvedFont, existing_font_dir};
 pub use gpu::{
-    RenderReport, RenderTiming, RenderedOutput, VideoRender, create_gpu_renderer, render_project,
-    render_project_to_path,
+    RenderReport, RenderTiming, RenderedOutput, VideoRender, WrittenOutput, create_gpu_renderer,
+    render_project, render_project_to_path,
 };
 pub use image_render::{EncodedImage, ImageRender};
 pub use job::RendererConfig;
-pub use lumen_gpu::GpuSettings;
+pub use lumen_gpu::{DenoiserSource, GpuSettings};
 pub use media::{HARDWARE_DECODE_ENV, LocalMediaStore, is_enabled_flag};
 pub use output::{
     DEFAULT_JPEG_QUALITY, FrameRange, MAX_ARCHIVE_FRAMES, OutputFormat, RenderOutput,

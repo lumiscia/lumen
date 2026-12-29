@@ -22,6 +22,7 @@ mod region;
 pub(crate) mod render;
 #[cfg(feature = "3d")]
 mod solid_mesh;
+pub(crate) mod surface_shader;
 mod text_3d;
 #[cfg(feature = "3d")]
 mod text_mesh;
@@ -43,7 +44,8 @@ pub(crate) use region::REGION;
 pub use region::{Region, RegionDelegate};
 
 use crate::node::processing::RasterSampling;
-use crate::node::{Deferred, NodeId, NodeParams, OutputRef};
+use crate::node::processing::wgsl_shader::SharedShader;
+use crate::node::{Deferred, NodeId, NodeParams, OutputRef, ShaderUniforms};
 
 /// Where something sits and which way it faces.
 #[derive(Debug, Clone, lumen_macros::Delegate)]
@@ -107,12 +109,17 @@ pub struct Material3dParams {
     /// plane.
     #[meta(role = "color")]
     pub color: [u8; 4],
-    /// 0 is a dielectric such as plastic, 1 a bare metal.
+    /// 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a
+    /// map does nothing at the default of 0: set this to 1 to let the map decide.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub metallic: f64,
-    /// 0 is a mirror finish, 1 fully diffuse.
+    /// 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to
+    /// let the map decide.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub roughness: f64,
+    /// How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says.
+    #[meta(step = 0.1)]
+    pub normal_scale: f64,
     /// Light the surface gives off on its own, as a multiple of its base colour.
     #[meta(min = 0, step = 0.1)]
     pub emissive: f64,
@@ -158,14 +165,34 @@ pub struct Material3dParams {
     /// footage behind it.
     #[meta()]
     pub shadow_catcher: bool,
-    /// How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each
-    /// pixel the one texel under it at any size, for pixel art.
+    /// How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest`
+    /// gives each pixel the one texel under it at any size, for pixel art.
     #[meta()]
     pub sampling: RasterSampling,
     /// With a `projector` wired, surfaces the projector can't see, behind surfaces that cast
     /// shadows, show the colour alone.
     #[meta()]
     pub projector_occlusion: bool,
+    /// A WGSL surface shader, or `shader:<name>` for the composition's `shaders` entry of that
+    /// name. It defines `fn surface(in: SurfaceInput, material: Surface) -> Surface`, which runs
+    /// after the params, `texture` and maps are read and before the surface is lit, in every pass
+    /// that draws the surface. It declares no bindings or entry points, may declare one
+    /// `var<uniform>` of a struct it declares, and reads `lumen.time`, `lumen.frame` and
+    /// `lumen.resolution`. Empty draws the material as it is. Unlike the other params it can't be
+    /// an expression, and a `shadow_catcher` can't have one. A source is at most 262144 bytes
+    /// (256 KiB).
+    #[meta(
+        name = "Surface shader",
+        format = "wgsl",
+        multiline,
+        recommended_rows = 10,
+        constant
+    )]
+    pub shader: String,
+    /// The surface shader's uniform struct field values by name, as `wgsl_shader`'s `uniforms`
+    /// takes them; unset fields are zero. Colours arrive in linear light.
+    #[meta(name = "Shader uniforms")]
+    pub uniforms: ShaderUniforms,
 }
 
 impl Default for Material3dParams {
@@ -174,6 +201,7 @@ impl Default for Material3dParams {
             color: [255, 255, 255, 255],
             metallic: 0.0,
             roughness: 0.5,
+            normal_scale: 1.0,
             emissive: 0.0,
             opacity: 1.0,
             alpha_mode: MaterialAlphaMode::Blend,
@@ -186,6 +214,8 @@ impl Default for Material3dParams {
             shadow_catcher: false,
             sampling: RasterSampling::Linear,
             projector_occlusion: true,
+            shader: String::new(),
+            uniforms: ShaderUniforms::default(),
         }
     }
 }
@@ -204,7 +234,7 @@ impl Material3dParams {
 
 /// How a surface responds to light, for the 3D objects it is wired into through their `material`
 /// input. One `material_3d` can be wired to any number of objects, which then share its params,
-/// so changing it changes them all. Every param but `alpha_mode` takes an expression.
+/// so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
 /// Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
 /// an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
 /// `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through
@@ -213,6 +243,15 @@ impl Material3dParams {
 /// the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`,
 /// `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
 /// `projector`; an `image_plane_3d` shows its own source and fails with either.
+///
+/// `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+/// texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+/// they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+/// `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+/// writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+/// The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+/// `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+/// image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
 ///
 /// A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
 /// would choose it, in place of texture coordinates, so it shows on any object but an image
@@ -245,10 +284,37 @@ pub struct Material3d {
     /// A scene whose camera projects `texture` onto the surfaces, usually a `camera_3d` alone.
     #[input(scene, optional)]
     pub projector: Option<OutputRef>,
+    /// Its red multiplies `roughness`: black is a mirror finish, white leaves `roughness` as it is.
+    #[input(raster, optional)]
+    pub roughness_map: Option<OutputRef>,
+    /// Its red multiplies `metallic`, which is 0 by default, so set `metallic` to 1 to use it.
+    #[input(raster, optional)]
+    pub metallic_map: Option<OutputRef>,
+    /// Tangent-space normals as a glTF normal map holds them, green pointing up the image.
+    #[input(raster, optional)]
+    pub normal_map: Option<OutputRef>,
+    /// The surface shader a literal `shader` stands for, set when the composition is built.
+    #[structural_hash(skip)]
+    pub(crate) shared: Option<std::sync::Arc<SharedShader>>,
+}
+
+impl Material3d {
+    /// The maps wired in, by input name.
+    fn maps(&self) -> [(&'static str, Option<OutputRef>); 3] {
+        [
+            ("roughness_map", self.roughness_map),
+            ("metallic_map", self.metallic_map),
+            ("normal_map", self.normal_map),
+        ]
+    }
 }
 
 /// Why a shadow catcher can't be masked.
 const MASKED_CATCHER: &str = "a shadow catcher's alpha sets its coverage; it can't be masked";
+
+/// Why a shadow catcher can't have a surface shader.
+const SHADED_CATCHER: &str =
+    "a shadow catcher shows only the shadows falling on it; it can't have a surface `shader`";
 
 /// Why a `projector` does nothing.
 const PROJECTOR_WITHOUT_TEXTURE: &str = "a `projector` needs a `texture` to project";
@@ -738,6 +804,10 @@ pub enum Light3dKind {
     Spot = 2,
     /// Lights every surface from all around, fully from above and at 35% from below.
     Ambient = 3,
+    /// A rectangle `width` by `height` centred on its position, shining from its face toward the
+    /// light's -Z: soft light that wraps around objects, and a rectangular highlight. Nothing
+    /// shows of it but its light; an unlit plane where it is shows it.
+    Rect = 4,
 }
 
 #[derive(Debug, Clone, lumen_macros::Delegate)]
@@ -749,9 +819,11 @@ pub struct Light3dParams {
     #[meta(role = "color")]
     pub color: [u8; 4],
     /// Unitless brightness multiplier; point and spot lights fall off with the square of distance.
+    /// A rect light's is spread over its area, so from afar it lights what is in front of it as
+    /// a point light of the same intensity does, whatever its size.
     #[meta(min = 0, step = 0.1)]
     pub intensity: f64,
-    /// Distance past which a point or spot light has no effect; 0 is unlimited.
+    /// Distance past which a point, spot or rect light has no effect; 0 is unlimited.
     #[meta(min = 0, step = 0.1)]
     pub range: f64,
     /// Full angle of a spot light's cone in degrees.
@@ -760,9 +832,17 @@ pub struct Light3dParams {
     /// Fraction of a spot light's cone, from its edge, that fades out.
     #[meta(min = 0, max = 1, step = 0.05)]
     pub spot_softness: f64,
+    /// A rect light's width along its X, in world units, whatever the scale it is placed with.
+    #[meta(min = 0, step = 0.1)]
+    pub width: f64,
+    /// A rect light's height along its Y, in world units.
+    #[meta(min = 0, step = 0.1)]
+    pub height: f64,
     /// Casts shadows from objects that block it onto those behind them. A scene draws shadows for
     /// its first 8 lights that cast them, in the order its scene inputs are wired, and warns
-    /// about the rest. A spot light's shadows reach 170° across at most.
+    /// about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast
+    /// from its centre over as much of what is in front of it as the camera sees, up to 170°
+    /// across, as sharp as `shadow_softness` says rather than softer for a larger light.
     #[meta()]
     pub cast_shadows: bool,
     /// Width in world units over which shadow edges blur, up to 16 texels of the light's shadow
@@ -789,6 +869,8 @@ impl Default for Light3dParams {
             range: 0.0,
             spot_angle: 45.0,
             spot_softness: 0.2,
+            width: 1.0,
+            height: 1.0,
             cast_shadows: false,
             shadow_softness: 0.02,
             shadow_distance: 50.0,
@@ -872,12 +954,14 @@ impl Merge3d {
 #[delegate(kind = "enum")]
 pub enum ToneMapping {
     /// Clips light above 1.
-    #[default]
     None = 0,
     /// The ACES filmic curve.
     Aces = 1,
     /// AgX, which desaturates bright light more naturally than ACES.
     Agx = 2,
+    /// Keeps light up to 0.8 as it is, and rolls brighter light off towards white.
+    #[default]
+    Neutral = 3,
 }
 
 /// What `render_3d` draws into a raster, each also an output of it of the same name. Depth,
@@ -1000,11 +1084,45 @@ pub struct Render3dParams {
     #[meta(min = 1, max = 4, enforced_min, step = 1)]
     pub supersample: i64,
     /// Views through the camera's lens averaged for its depth of field, each a draw of the scene
-    /// at the supersampled size: more is a smoother blur. Does nothing while the camera's `f_stop`
-    /// is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are
-    /// drawn from the centre of the lens, sharp.
+    /// at the supersampled size: more is a smoother blur. They are averaged as light and then tone
+    /// mapped, so a highlight brighter than white blurs at its full brightness, while unlit rasters
+    /// and the fog keep their colours. Does nothing while the camera's `f_stop` is 0 or its
+    /// projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the
+    /// centre of the lens, sharp.
     #[meta(min = 1, max = 64, enforced_min, step = 1)]
     pub dof_samples: i64,
+    /// How much corners, creases and the ground under objects darken where nearby surfaces keep out
+    /// the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as
+    /// they do. It is found from what the camera sees, so things out of view or behind others hide
+    /// none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light
+    /// reaches by itself and ignores it.
+    #[meta(min = 0, max = 1, step = 0.05)]
+    pub ambient_occlusion: f64,
+    /// How far away, in world units, a surface can be and still hide light with
+    /// `ambient_occlusion`.
+    #[meta(min = 0, step = 0.05)]
+    pub ambient_occlusion_radius: f64,
+    /// Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other,
+    /// light bounces between them, and rect lights cast shadows that soften with distance. It draws
+    /// the same materials, lights, environment and lens, and antialiases and blurs with
+    /// `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
+    /// or a scene with surface shaders, projected textures or GPU particles, the scene is drawn as
+    /// it is without, with a `scene.path_tracing_unavailable` warning. The browser preview always
+    /// draws it that way, without one.
+    #[meta(constant)]
+    pub path_tracing: bool,
+    /// Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
+    /// grows with it. Halving the noise takes four times as many.
+    #[meta(min = 1, max = 4096, enforced_min, step = 1)]
+    pub path_samples: i64,
+    /// How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone,
+    /// without reflections.
+    #[meta(min = 0, max = 16, enforced_min, step = 1)]
+    pub path_bounces: i64,
+    /// Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is
+    /// installed. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.
+    #[meta(constant)]
+    pub path_denoise: bool,
     /// Exposure adjustment in stops before tone mapping.
     #[meta(step = 0.1)]
     pub exposure: f64,
@@ -1055,8 +1173,14 @@ impl Default for Render3dParams {
             height: 0,
             supersample: 2,
             dof_samples: 16,
+            ambient_occlusion: 0.0,
+            ambient_occlusion_radius: 0.5,
+            path_tracing: false,
+            path_samples: 64,
+            path_bounces: 4,
+            path_denoise: true,
             exposure: 0.0,
-            tone_mapping: ToneMapping::None,
+            tone_mapping: ToneMapping::Neutral,
             environment: 1.0,
             environment_map: String::new(),
             environment_rotation: 0.0,

@@ -5,8 +5,8 @@ use lumen_ffmpeg::VideoEncoderChoice;
 use lumen_gpu::GpuSettings;
 
 use super::{
-    CancelToken, Error, ImageRender, OutputFormat, RenderOptions, RenderOutput, RenderProgress,
-    RenderedOutput, VideoRender,
+    CancelToken, Error, ImageRender, RenderOptions, RenderOutput, RenderProgress, RenderedOutput,
+    VideoRender, WrittenOutput,
     gpu::render_to_path,
     job::{DeviceNeeds, HeldRenderer, RendererConfig},
     media::LocalMediaStore,
@@ -61,7 +61,7 @@ impl RenderSession {
         options: &RenderOptions,
         path: &Path,
         on_progress: &mut dyn FnMut(RenderProgress),
-    ) -> Result<OutputFormat, Error> {
+    ) -> Result<WrittenOutput, Error> {
         render_to_path(Some(self), composition, options, path, on_progress)
     }
 

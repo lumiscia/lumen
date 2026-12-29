@@ -22,15 +22,18 @@ const MAX_DEVICE_SIGMA: f64 = 340.0;
 
 /// Sigma bands in which neighboring levels are crossfaded: the quarter level
 /// fades in over `QUARTER_BAND` and replaces the sixteenth over `SIXTEENTH_BAND`.
-const QUARTER_BAND: (f64, f64) = (18.0, 22.0);
+const QUARTER_BAND: (f64, f64) = (10.0, 12.0);
 const SIXTEENTH_BAND: (f64, f64) = (72.0, 88.0);
 
 const QUARTER_FACTOR: u32 = 4;
 const SIXTEENTH_FACTOR: u32 = 16;
 
-/// Variance per axis that box reduction and bilinear sampling add, as a fraction
-/// of the square of the reduction factor. Mirrored in `gaussian.wgsl`.
-const RESAMPLE_VARIANCE: f64 = 0.25;
+/// Variance per axis that reducing with a tent (1/6) and sampling back with a cubic B-spline (1/3)
+/// add, as a fraction of the square of the reduction factor. Mirrored in `gaussian.wgsl`.
+const RESAMPLE_VARIANCE: f64 = 0.5;
+
+/// Texels a cubic B-spline reads on each side of the one it samples.
+const SPLINE_REACH: u32 = 2;
 
 const SHADER_BODY: &str = wgsl!(alpha, "gaussian.wgsl");
 
@@ -63,14 +66,15 @@ fn within_limit(value: f64) -> bool {
 
 /// Device pixels past the pixels a blur of `radius` at `scale` reads that it can still write, at
 /// its widest across the levels it may blur on, or `None` when `radius` is too large or not a
-/// number to be bounded. A reduced level reaches its kernel and one block more on each side
-/// for the box reduction and one for the bilinear read back.
+/// number to be bounded. A reduced level reaches its kernel, two blocks more on each side
+/// for the tent it is reduced with and the spline it is read back with.
 fn blur_reach(radius: f64, scale: f64) -> Option<u32> {
     if !within_limit(radius) {
         return None;
     }
     let sigma = f64::from(sigma_for_radius(radius, scale));
-    let level = |factor: u32| factor * (kernel_reach(reduced_sigma(sigma, factor)) + 2);
+    let level =
+        |factor: u32| factor * (kernel_reach(reduced_sigma(sigma, factor)) + 2 + SPLINE_REACH);
     let mut reach = kernel_reach(sigma);
     if sigma > QUARTER_BAND.0 {
         reach = reach.max(level(QUARTER_FACTOR));
@@ -109,22 +113,23 @@ pub(crate) fn blur_bounds(
 }
 
 impl Padding {
-    /// Without a shift the canvas edge extension is all the padding needs: one
-    /// block of edge-extended (or transparent) texels. A shifted source can put
+    /// Without a shift the canvas edge extension is all the padding needs: the edge-extended (or
+    /// transparent) blocks the spline reads past the canvas. A shifted source can put
     /// content anywhere within the kernel reach of the canvas, so every level is
     /// padded by the reach of the largest sigma it blurs.
     fn new(shifted: bool) -> Self {
         if !shifted {
             return Self {
                 full: 0,
-                quarter: 1,
-                sixteenth: 1,
+                quarter: SPLINE_REACH,
+                sixteenth: SPLINE_REACH,
             };
         }
         Self {
             full: kernel_reach(QUARTER_BAND.1),
-            quarter: kernel_reach(reduced_sigma(SIXTEENTH_BAND.1, QUARTER_FACTOR)),
-            sixteenth: kernel_reach(reduced_sigma(MAX_DEVICE_SIGMA, SIXTEENTH_FACTOR)),
+            quarter: kernel_reach(reduced_sigma(SIXTEENTH_BAND.1, QUARTER_FACTOR)) + SPLINE_REACH,
+            sixteenth: kernel_reach(reduced_sigma(MAX_DEVICE_SIGMA, SIXTEENTH_FACTOR))
+                + SPLINE_REACH,
         }
     }
 
@@ -258,8 +263,10 @@ pub(crate) fn programs(
 /// [`blur_bounds`]; the texels it leaves out are read as transparent, which they are only
 /// when no blur reaches them.
 ///
-/// Small radii blur at full resolution. Larger ones are box-reduced by 4 or 16, blurred there
-/// with a bounded kernel and sampled back bilinearly, so the cost stays flat as the radius grows.
+/// Small radii blur at full resolution. Larger ones are reduced by 4 or 16 with a tent, blurred
+/// there with a bounded kernel and sampled back with a cubic B-spline, so the cost stays flat as
+/// the radius grows. The tent keeps the centre of a light where it is within its block, so a small
+/// one's blur glides rather than steps as it moves, and the spline leaves no creases.
 /// Neighboring levels are crossfaded around the switch. The reduced levels reduce straight from
 /// `source`, so they never depend on each other.
 pub(crate) fn record_passes(

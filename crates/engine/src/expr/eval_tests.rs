@@ -1271,36 +1271,63 @@ fn text_measure_builtins_follow_the_nodes_text_properties() {
             },
         })),
     );
-    let measure = |function: &str, frame: f64, with_graph: bool| {
+    let measure = |source: String, frame: f64| {
         let ctx = ExpressionContext {
             frame,
-            graph: with_graph.then_some(&graph),
+            graph: Some(&graph),
             ..test_context()
-        };
-        let source = if with_graph {
-            format!("{function}(node(8))")
-        } else {
-            let size = 24.0 + frame;
-            format!("{function}(\"Morning update\", {size}, 120, \"Roboto\")")
         };
         match Expression::parse(&source).unwrap().evaluate(&ctx) {
             Ok(ExpressionValue::Number(value)) => value,
             other => panic!("{source}: {other:?}"),
         }
     };
+    let by_hand = |function: &str, text: &str, frame: f64| {
+        let size = 24.0 + frame;
+        measure(
+            format!("{function}('{text}', {size}, 120, 'Roboto')"),
+            frame,
+        )
+    };
     for function in ["text_width", "text_height"] {
-        let (first, later) = (measure(function, 0.0, true), measure(function, 8.0, true));
+        let node = |frame| measure(format!("{function}(node(8))"), frame);
+        let (first, later) = (node(0.0), node(8.0));
         assert_ne!(first, later, "{function} ignores the animated font size");
-        assert_eq!(first, measure(function, 0.0, false), "{function} at 0");
-        assert_eq!(later, measure(function, 8.0, false), "{function} at 8");
-    }
+        assert_eq!(
+            first,
+            by_hand(function, "Morning update", 0.0),
+            "{function} at 0"
+        );
+        assert_eq!(
+            later,
+            by_hand(function, "Morning update", 8.0),
+            "{function} at 8"
+        );
 
-    for source in [
-        "text_width(node(8), 32, 300, \"Roboto\")",
-        "text_height(node(8), 32, 300, \"Roboto\")",
+        let other = |text: &str, frame| {
+            measure(format!("{function}(node(8), concat('{text}', ''))"), frame)
+        };
+        assert_eq!(
+            other("Morning update", 8.0),
+            later,
+            "{function} of its content"
+        );
+        assert_eq!(other("Morning", 8.0), by_hand(function, "Morning", 8.0));
+    }
+    assert!(
+        measure("text_height(node(8), 'Morning')".to_string(), 0.0)
+            < measure("text_height(node(8))".to_string(), 0.0)
+    );
+
+    for (source, expected) in [
+        (
+            "text_width(node(8), 32, 300, \"Roboto\")",
+            "takes only the text",
+        ),
+        ("text_height(node(8), 32)", "must be a string, got number"),
     ] {
         let error = Expression::parse(source).unwrap_err().to_string();
-        assert!(error.contains("does not accept override"), "{error}");
+        assert!(error.contains(expected), "{error}");
     }
 }
 
@@ -1485,6 +1512,7 @@ fn span_colors_may_read_the_measurement_of_their_text() {
     let content = crate::node::source::text_content::TextContentDelegate::from_json_value(
         &serde_json::json!([{
             "text": "Morning",
+            "font_size": 80,
             "color": "=if(text_width(node(8)) > 10, #ff0000, #0000ff)",
             "underline": { "paint": "=if(text_height(node(8)) > 10, #ff0000, #0000ff)" }
         }]),
@@ -1510,11 +1538,14 @@ fn span_colors_may_read_the_measurement_of_their_text() {
         ..test_context()
     };
 
-    let width = Expression::parse("text_width(node(8))")
-        .unwrap()
-        .evaluate(&ctx);
+    let measure = |source: &str| Expression::parse(source).unwrap().evaluate(&ctx).unwrap();
+    let width = measure("text_width(node(8))");
 
-    assert!(matches!(width, Ok(ExpressionValue::Number(value)) if value > 10.0));
+    assert!(matches!(width, ExpressionValue::Number(value) if value > 10.0));
+    // Other text takes the node's style, not the spans of its content.
+    let other = measure("text_width(node(8), 'Morning')");
+    assert_eq!(other, measure("text_width('Morning')"));
+    assert_ne!(other, width);
 }
 
 #[test]
@@ -1556,36 +1587,42 @@ fn span_baseline_shifts_may_read_the_measurement_of_their_text() {
 
 #[test]
 fn recursive_text_measurement_returns_error_instead_of_panicking() {
-    let text_id = NodeId::new(8);
-    let mut graph = Graph::new();
-    graph.nodes.insert(
-        text_id,
-        NodeKind::Text(Box::new(Text {
-            id: text_id,
-            params: crate::node::source::text::TextParamsDelegate {
-                layout: crate::node::source::text::TextLayoutParamsDelegate {
-                    content: crate::node::source::text_content::TextContentDelegate::Text(
-                        crate::node::Deferred::Expr(Box::new(
-                            Expression::parse("text_width(node(8))").unwrap(),
-                        )),
-                    ),
+    // Measuring other text in a node's style still evaluates the node's content.
+    for content in ["text_width(node(8))", "text_width(node(8), 'other')"] {
+        let text_id = NodeId::new(8);
+        let mut graph = Graph::new();
+        graph.nodes.insert(
+            text_id,
+            NodeKind::Text(Box::new(Text {
+                id: text_id,
+                params: crate::node::source::text::TextParamsDelegate {
+                    layout: crate::node::source::text::TextLayoutParamsDelegate {
+                        content: crate::node::source::text_content::TextContentDelegate::Text(
+                            crate::node::Deferred::Expr(Box::new(
+                                Expression::parse(content).unwrap(),
+                            )),
+                        ),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        })),
-    );
-    let ctx = ExpressionContext {
-        graph: Some(&graph),
-        ..test_context()
-    };
+            })),
+        );
+        let ctx = ExpressionContext {
+            graph: Some(&graph),
+            ..test_context()
+        };
 
-    let error = Expression::parse("text_width(node(8))")
-        .unwrap()
-        .evaluate(&ctx)
-        .expect_err("recursive text measurement must fail");
+        let error = Expression::parse(content)
+            .unwrap()
+            .evaluate(&ctx)
+            .expect_err("recursive text measurement must fail");
 
-    assert!(error.to_string().contains("do they read each other?"));
+        assert!(
+            error.to_string().contains("do they read each other?"),
+            "{content}: {error}"
+        );
+    }
 }
 
 /// Text nodes `1..=count` with the given `font_size` and `content` expressions, where

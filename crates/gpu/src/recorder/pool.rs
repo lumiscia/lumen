@@ -230,9 +230,10 @@ impl Recorder {
         }
 
         let mut passes = std::mem::take(&mut self.passes);
+        let mut lists = std::mem::take(&mut self.texture_lists);
         for (index, pass) in passes.iter_mut().enumerate() {
             let textures = &mut self.frame_textures;
-            pass.textures_mut(|tex| {
+            pass.textures_mut(&mut lists, |tex| {
                 if let Some(frame) = tex.frame_index() {
                     textures[frame].last_use = index;
                 }
@@ -249,7 +250,7 @@ impl Recorder {
         let mut ended = Vec::new();
         for (index, pass) in passes.iter_mut().enumerate() {
             ended.clear();
-            pass.textures_mut(|tex| {
+            pass.textures_mut(&mut lists, |tex| {
                 let Some(frame) = tex.frame_index() else {
                     return;
                 };
@@ -275,6 +276,7 @@ impl Recorder {
             }
         }
         self.passes = passes;
+        self.texture_lists = lists;
         // What no pass uses still has to exist when something reads it after the frame.
         for index in 0..self.frame_textures.len() {
             if Some(index) == output_frame || self.frame_textures[index].retains > 0 {

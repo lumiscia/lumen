@@ -67,6 +67,7 @@ export const engineExpressions = {
   media_height: generated.mediaHeight,
   media_fps: generated.mediaFps,
   media_frames: generated.mediaFrames,
+  audio_level: generated.audioLevel,
   in_quad: generated.inQuad,
   out_quad: generated.outQuad,
   in_out_quad: generated.inOutQuad,

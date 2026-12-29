@@ -280,12 +280,12 @@ fn blur_and_shadow_share_a_kernel_but_not_an_edge_mode() {
 #[test]
 fn gaussian_continuity() {
     let mut cases = Vec::new();
-    // The reduced levels fade in over radius 30.7-37.6 and 124-152. A stripe on the canvas edge
+    // The reduced levels fade in over radius 16.8-20.3 and 124-152. A stripe on the canvas edge
     // is extended by the clamped edge, and must keep its alpha across each switch.
     for (width, radii) in [
-        (1, [34.14, 34.15]),
+        (1, [18.55, 18.56]),
         (4, [138.06, 138.07]),
-        (1, [28.0, 40.0]),
+        (1, [16.0, 21.0]),
         (1, [123.5, 152.5]),
     ] {
         for x in [0, 512 - width] {
@@ -301,7 +301,7 @@ fn gaussian_continuity() {
             );
         }
     }
-    for radii in [[34.0, 34.3], [137.5, 138.5]] {
+    for radii in [[18.5, 18.6], [137.5, 138.5]] {
         cases.push(swept(
             format!("a square's blur does not pop from radius {radii:?}"),
             (512, 512),
@@ -311,7 +311,7 @@ fn gaussian_continuity() {
         ));
     }
     // A rectangle shifted fully off the canvas still bleeds back in at every level.
-    let radii = [10.0, 80.0, 200.0, 34.14, 34.15, 138.06, 138.07];
+    let radii = [10.0, 80.0, 200.0, 18.55, 18.56, 138.06, 138.07];
     for (rect, offset, probe) in [
         (white(100.0, 200.0, 128, 128), [-230.0, 0.0], (0, 264)),
         (white(200.0, 100.0, 128, 128), [0.0, -230.0], (264, 0)),

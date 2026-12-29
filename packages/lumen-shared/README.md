@@ -116,6 +116,45 @@ Nodes get their ids when the composition is assembled. A node read only by an ex
 
 `e.keyframes` takes its keys as arguments or as one non-empty array, after an optional easing, as in `e.keyframes(e.frame, "smooth", keys)`. `e.num(value)` makes a number an expression and returns an expression as it is. `e.text_width` and `e.text_height` take a font asset as the font family, as in `e.text_width("Interview", 72, 0, assets.Inter)`, which reads it by its alias, `'Inter'`.
 
+Given a text node and a string, `e.text_width` and `e.text_height` measure that string as if it were the node's content, with every other param of the node: font, size, weight, spacing, wrapping and line height. A caption's highlight can follow the words said so far:
+
+```ts
+import { composition, expressions as e, nodes as n } from "@lumiscia/lumen-shared";
+
+const line = "Good morning, everyone";
+const said = e.when(e.frame.lt(12), "Good", e.when(e.frame.lt(24), "Good morning,", line));
+const caption = n.text({ content: line, font_size: 64, color: "#111111", position: [96, 400] });
+const highlight = n.shape_2d({
+  position: [80, 392],
+  width: e.text_width(caption, said).add(32),
+  height: e.text_height(caption).add(16),
+  border_radius: 12,
+});
+
+export const film = composition({
+  timeline: { duration_seconds: 2 },
+  root: n.merge({
+    base: n.render_2d({ drawing: n.fill_2d({ geometry: highlight, paint: "#ffd23f" }) }),
+    overlay: caption,
+  }),
+});
+```
+
+```json
+{
+  "id": 1,
+  "type": "shape_2d",
+  "params": {
+    "position": [80, 392],
+    "width": "=(text_width(node(0), if((frame < 12), 'Good', if((frame < 24), 'Good morning,', 'Good morning, everyone'))) + 32)",
+    "height": "=(text_height(node(0)) + 16)",
+    "border_radius": 12
+  }
+}
+```
+
+The string can be any string expression, such as part of a prop. Spans style parts of the node's own content, so a node with spans measures the string in the node's params alone. A node measuring other text in its own style from its `content` is a cycle, and an error.
+
 ## Assets
 
 A composition declares every media file it reads, with its kind: `video`, `audio`, `image`, `font`, `model`, `environment` or `lut`. `defineAssets` returns a typed reference for each name, and `composition({ assets })` writes the declarations into the JSON:
@@ -346,6 +385,66 @@ export const film = composition({
   "speed": 1.25
 }
 ```
+
+## Following a sound
+
+`e.audio_level(asset, time, lowHz, highHz)` is how loud an audio or video asset is `time` seconds into it, from 0 to 1, so a param can follow the music. Without a band it measures the whole sound; between `lowHz` and `highHz` it follows one part, such as a kick drum at 30 to 150 Hz or a hi-hat above 5000 Hz. This circle swells on every kick:
+
+```ts
+import {
+  audioClip,
+  composition,
+  defineAssets,
+  expressions as e,
+  nodes as n,
+} from "@lumiscia/lumen-shared";
+
+const assets = defineAssets({ music: "audio" });
+const kick = e.audio_level(assets.music, e.time, 30, 150);
+const size = kick.mul(0.4).add(1);
+
+export const film = composition({
+  assets,
+  timeline: { fps: 30, duration_seconds: 10 },
+  root: n.render_2d({
+    drawing: n.fill_2d({
+      geometry: n.shape_2d({
+        geometry_kind: "ellipse",
+        width: 200,
+        height: 200,
+        position: [860, 440],
+        anchor: [100, 100],
+        scale: e.vec2(size, size),
+      }),
+      paint: [255, 80, 40, 255],
+    }),
+  }),
+  audio: [audioClip({ source: assets.music })],
+});
+```
+
+```json
+{
+  "type": "shape_2d",
+  "params": {
+    "geometry_kind": "ellipse",
+    "width": 200,
+    "height": 200,
+    "position": [860, 440],
+    "anchor": [100, 100],
+    "scale": "=vec2(((audio_level('music', time, 30, 150) * 0.4) + 1), ((audio_level('music', time, 30, 150) * 0.4) + 1))"
+  }
+}
+```
+
+The level is the RMS of the sound over 50 ms centred on `time`, divided by that of the loudest 50 ms of the same source in the same band, with the left and right channels added as power. Silence and times outside the source are 0. It depends only on the source and the time, so a frame renders the same alone, in a range or in the whole film, at any frame rate.
+
+- `time` counts in the source, not the timeline, and defaults to the composition's `time`. The function knows nothing of clips: for a clip of the music that starts 2 s into the film, read `e.audio_level(assets.music, e.time.sub(2))`.
+- The asset and the band are literals, so every source and band to analyse is known when the composition loads. A render decodes each source once, for all its bands, before its first frame; a composition that doesn't call it pays nothing.
+- There is no attack or release. For a softer pulse, average a few calls: `(audio_level('music', time - 0.04, 30, 150) + audio_level('music', time, 30, 150) + audio_level('music', time + 0.04, 30, 150)) / 3`. Averaging only earlier times makes it fall slowly after each hit.
+- It reads a source, never the mix, and only node params can call it: audio gains and timing expressions can't.
+- `check` reports an asset that isn't declared, one without sound such as an image, and a band that is empty or outside 0 to 24000 Hz. A video without an audio stream fails the render as an audio clip of it does.
+- The browser preview loads the sound of an audio asset before the first frame. The sound of a video it decodes in parts reads 0 until all of it is in, and the frame then redraws.
 
 ## Precompositions
 

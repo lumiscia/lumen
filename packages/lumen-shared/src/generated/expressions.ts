@@ -262,7 +262,9 @@ export function step(from: Num, to: Num, t: Num): Expr<number> {
  * `text_height('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's
  * defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels,
  * 0 for 1.2 × the font size. `text_height(node(id))` measures a `text` or `text_2d` node with all
- * its params, a `text` node's spans and `font_features` included.
+ * its params, a `text` node's spans and `font_features` included. `text_height(node(id), text)`
+ * measures `text` as if it were that node's content, e.g. the words of a caption said so far; spans
+ * style parts of the node's own content, so `text` takes the node's params alone.
  */
 export function textHeight(
   text: AnyArg,
@@ -282,7 +284,9 @@ export function textHeight(
  * 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is
  * `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size.
  * `text_width(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's
- * spans and `font_features` included.
+ * spans and `font_features` included. `text_width(node(id), text)` measures `text` as if it were
+ * that node's content, e.g. the words of a caption said so far; spans style parts of the node's own
+ * content, so `text` takes the node's params alone.
  */
 export function textWidth(
   text: AnyArg,
@@ -622,6 +626,19 @@ export function mediaFps(name: Arg<string>): Expr<number> {
  */
 export function mediaFrames(name: Arg<string>): Expr<number> {
   return call("media_frames", [name]);
+}
+
+/**
+ * How loud the audio or video asset `source` is `time` seconds into it, from 0 to 1: the RMS of its
+ * sound over 50 ms centred on `time`, divided by that of its loudest 50 ms in the same band. `time`
+ * defaults to `time`; it counts in the source, so a clip that starts 2 s in reads
+ * `audio_level('music', time - 2)`. `low_hz` and `high_hz` limit it to a frequency band, as in
+ * `audio_level('music', time, 30, 150)` for a kick drum, and default to the whole range. Silence
+ * and times outside the source give 0. `source`, `low_hz` and `high_hz` are literals, and each
+ * source is analysed once before the first frame. Not in timing or audio expressions.
+ */
+export function audioLevel(source: Arg<string>, time?: Num, lowHz?: Num, highHz?: Num): Expr<number> {
+  return call("audio_level", [source, time, lowHz, highHz]);
 }
 
 /**

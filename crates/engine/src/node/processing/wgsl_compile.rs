@@ -1,9 +1,11 @@
-//! Compiles a `wgsl_shader`'s source as a native renderer does, so loading reports a shader that
-//! doesn't compile. The browser build leaves this to the browser's WebGPU.
+//! Compiles a `wgsl_shader`'s or a surface shader's source as a native renderer does, so loading
+//! reports a shader that doesn't compile. The browser build leaves this to the browser's WebGPU.
+
+use std::collections::HashMap;
 
 use naga::{
-    AddressSpace, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage, Span, StorageAccess,
-    StorageFormat, TypeInner,
+    AddressSpace, Expression, ImageClass, ImageDimension, Module, ScalarKind, ShaderStage, Span,
+    StorageAccess, StorageFormat, TypeInner,
     front::wgsl::Frontend,
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
@@ -16,20 +18,89 @@ pub(super) fn problem(assembled: &str, source: &str) -> Option<String> {
         .unwrap_or_else(|error| Some(format!("could not start compiling the shader: {error}")))
 }
 
-fn compile_problem(assembled: &str, source: &str) -> Option<String> {
-    let module = match Frontend::new().parse(assembled) {
-        Ok(module) => module,
-        Err(error) => {
-            let spans = error.labels().map(|(span, _)| span);
-            return Some(located(assembled, source, spans, error.message()));
-        }
+/// Whether the shader `assembled` can read `lumen.time` or `lumen.frame`, the only members of the
+/// prelude's `lumen` global that change by themselves. It can't only if every use of `lumen` in
+/// the module is a direct access to one of its other members; any other use, such as loading the
+/// whole struct, counts as a read. A shader that doesn't compile counts as one too.
+pub(super) fn reads_time(assembled: &str) -> bool {
+    lumen_gpu::on_shader_compile_stack(|| module_reads_time(assembled)).unwrap_or(true)
+}
+
+fn module_reads_time(assembled: &str) -> bool {
+    let Ok(module) = Frontend::new().parse(assembled) else {
+        return true;
     };
-    match Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) {
-        Ok(info) => entry_problem(&module, assembled, source)
+    let Ok(info) = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module)
+    else {
+        return true;
+    };
+    let Some((lumen, var)) = module
+        .global_variables
+        .iter()
+        .find(|(_, var)| var.name.as_deref() == Some("lumen"))
+    else {
+        return true;
+    };
+    let TypeInner::Struct { members, .. } = &module.types[var.ty].inner else {
+        return true;
+    };
+    let still = |index: u32| {
+        members
+            .get(index as usize)
+            .is_some_and(|member| !matches!(member.name.as_deref(), Some("time" | "frame")))
+    };
+    let entries = module
+        .entry_points
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (&entry.function, info.get_entry_point(index)));
+    let functions = module
+        .functions
+        .iter()
+        .map(|(handle, function)| (function, &info[handle]));
+    functions.chain(entries).any(|(function, info)| {
+        // Each reference to the global that isn't an access to a still member is a read, and the
+        // validator counts every reference.
+        let mut still_accesses: HashMap<_, usize> = HashMap::new();
+        for (_, expression) in function.expressions.iter() {
+            if let Expression::AccessIndex { base, index } = expression
+                && still(*index)
+            {
+                *still_accesses.entry(*base).or_default() += 1;
+            }
+        }
+        function.expressions.iter().any(|(handle, expression)| {
+            matches!(expression, Expression::GlobalVariable(global) if *global == lumen)
+                && info[handle].ref_count != still_accesses.get(&handle).copied().unwrap_or(0)
+        })
+    })
+}
+
+fn compile_problem(assembled: &str, source: &str) -> Option<String> {
+    match validated(assembled, source) {
+        Ok((module, info)) => entry_problem(&module, assembled, source)
             .or_else(|| binding_problem(&module, &info, assembled, source)),
+        Err(problem) => Some(problem),
+    }
+}
+
+/// Why `assembled`, the user's `source` followed by what the engine appends, fails to parse or
+/// validate, as [`problem`] finds it, without asking for an entry point or bindings.
+pub(crate) fn module_problem(assembled: &str, source: &str) -> Option<String> {
+    lumen_gpu::on_shader_compile_stack(|| validated(assembled, source).err())
+        .unwrap_or_else(|error| Some(format!("could not start compiling the shader: {error}")))
+}
+
+fn validated(assembled: &str, source: &str) -> Result<(Module, ModuleInfo), String> {
+    let module = Frontend::new().parse(assembled).map_err(|error| {
+        let spans = error.labels().map(|(span, _)| span);
+        located(assembled, source, spans, error.message())
+    })?;
+    match Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module) {
+        Ok(info) => Ok((module, info)),
         Err(error) => {
             let spans = error.spans().map(|(span, _)| *span);
-            Some(located(assembled, source, spans, &chain(error.as_inner())))
+            Err(located(assembled, source, spans, &chain(error.as_inner())))
         }
     }
 }

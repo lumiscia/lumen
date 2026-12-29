@@ -7,9 +7,9 @@ use lumen_engine::{
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    CENTER, SIZE, covered, environment_file, flat, fox, fox_media, framed, image, listed, lit_by,
-    material, merge, model, plane, plate, quads, render_3d, render_3d_with, sphere, unlit,
-    with_material,
+    CENTER, GroundView, SIZE, covered, declaring, environment_file, every_pixel, flat, fox,
+    fox_media, framed, gradient, image, light, listed, lit_by, material, merge, model, plane,
+    plate, quads, render_3d, render_3d_with, sphere, unlit, with_material,
 };
 use crate::support::{
     BLUE, CLEAR, Case, Expect, Frame, GREEN, RED, Scene, TestMedia, check, frame_of, gpu, render,
@@ -313,6 +313,52 @@ fn point_and_spot_lights_leave_what_they_do_not_reach_unlit() {
             })),
         ),
     ]);
+}
+
+#[test]
+fn a_rect_light_on_a_glossy_floor_shows_a_highlight_of_its_extents() {
+    // Seen straight down, a mirror-like floor reflects the light where it is below it: 2 units
+    // along X and 1 along Z.
+    let view = GroundView::WHOLE;
+    let mut nodes = view.nodes(
+        vec![light(
+            60,
+            json!({ "light": "rect", "intensity": 4, "width": 2, "height": 1,
+                    "position": [0, 1, 0], "rotation": [-90, 0, 0] }),
+        )],
+        json!({}),
+    );
+    nodes[0]["params"] = json!({ "metallic": 1, "roughness": 0.15 });
+    let frame = frame_of(declaring(json!(nodes)), &TestMedia::default());
+    let extents = [-1.0, -0.5, 1.0, 0.5];
+    for at in every_pixel() {
+        let [r, ..] = frame.pixel(at.0, at.1);
+        if view.inside(at, extents, 1.5) {
+            assert!(r > 200, "{at:?} is in the highlight, at {r}");
+        } else if !view.inside(at, extents, -1.5) {
+            assert!(r < 60, "{at:?} is outside the highlight, at {r}");
+        }
+    }
+
+    // Seen along the floor, a light rising out of it shows only what is above the floor.
+    let glossy = json!({ "id": 1, "type": "shape_3d", "params": {
+        "shape": "plane", "size": [6, 1, 6] } });
+    let rising = vec![
+        material(2, json!({ "metallic": 1, "roughness": 0.1 })),
+        with_material(glossy, 2),
+        light(
+            3,
+            json!({ "light": "rect", "intensity": 4, "width": 0.8, "height": 0.6,
+                    "position": [-1, -0.299, 0], "rotation": [0, -90, 0] }),
+        ),
+        json!({ "id": 4, "type": "camera_3d", "params": {
+            "projection": "orthographic", "ortho_height": 0.02, "position": [4, 0.04, 0],
+            "look_at": true, "target": [0, 0, 0] } }),
+        merge(5, &[1, 3, 4], json!({})),
+    ];
+    let rising = render_3d_with(json!({ "environment": 0 }), rising);
+    let [r, ..] = frame_of(rising, &TestMedia::default()).pixel(CENTER, CENTER);
+    assert!(r < 40, "a millimetre of light shows {r}");
 }
 
 #[test]
@@ -638,11 +684,73 @@ fn a_sphere_wraps_its_materials_texture_from_minus_z_with_its_top_row_at_the_pol
 }
 
 #[test]
+fn a_material_3ds_roughness_and_metallic_maps_multiply_them_by_the_red_a_hex_colour_writes() {
+    // `#808080` reads 128/255 in either blend space, so maps of it multiplying a `roughness` and
+    // `metallic` of 1 light the sphere as those params set to 128/255 do.
+    let half = 128.0 / 255.0;
+    let media = image(|_, _| [128, 128, 128, 255]);
+    let sphere_of = |params: Value, mapped: bool, blend_space: &str| {
+        let mut nodes = sphere(params);
+        if mapped {
+            nodes.insert(0, plate(10));
+            nodes[1]["in"] = json!({ "roughness_map": 10, "metallic_map": 10 });
+        }
+        let mut scene = render_3d(nodes);
+        scene.0["blend_space"] = json!(blend_space);
+        frame_of(scene, &media)
+    };
+    for blend_space in ["linear", "srgb"] {
+        let full = json!({ "metallic": 1, "roughness": 1 });
+        let mapped = sphere_of(full.clone(), true, blend_space);
+        let set = sphere_of(
+            json!({ "metallic": half, "roughness": half }),
+            false,
+            blend_space,
+        );
+        assert!(
+            differ(&mapped, &set) <= 2,
+            "{blend_space}: mapped and set differ"
+        );
+        let unmapped = sphere_of(full, false, blend_space);
+        assert!(
+            differ(&mapped, &unmapped) > 20,
+            "{blend_space}: the maps change the sphere"
+        );
+    }
+}
+
+/// The most any channel of any pixel differs between `a` and `b`.
+fn differ(a: &Frame, b: &Frame) -> u8 {
+    every_pixel()
+        .flat_map(|(x, y)| (0..4).map(move |c| a.pixel(x, y)[c].abs_diff(b.pixel(x, y)[c])))
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_surface_shader_lights_a_sphere_as_the_params_it_sets_do() {
+    let shader = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.metallic = 0.6;
+    out.roughness = 0.3;
+    out.emissive = vec3<f32>(0.2);
+    return out;
+}";
+    let lit = |params: Value| frame_of(render_3d(sphere(params)), &TestMedia::default());
+    let set = lit(json!({ "metallic": 0.6, "roughness": 0.3, "emissive": 0.2 }));
+    assert!(differ(&set, &lit(json!({ "shader": shader }))) <= 1);
+    assert!(
+        differ(&set, &lit(json!({}))) > 20,
+        "the params change the sphere"
+    );
+}
+
+#[test]
 fn a_material_3d_that_reads_the_frame_redraws_the_scene_and_a_static_one_keeps_it() {
     let gpu = gpu();
     let media = TestMedia::default();
-    let frames = |color: Value| {
-        let mut composition = shared_material(color).frames(4);
+    let frames = |scene: Scene| {
+        let mut composition = scene.frames(4);
         composition.0["timeline"]["fps"] = json!(4);
         let composition = Composition::from(composition);
         let mut renderer = gpu.renderer();
@@ -652,16 +760,25 @@ fn a_material_3d_that_reads_the_frame_redraws_the_scene_and_a_static_one_keeps_i
         (frames, renderer.skipped_pass_count())
     };
 
-    let (still, skipped) = frames(json!(RED));
+    let (still, skipped) = frames(shared_material(json!(RED)));
     assert!(still.iter().all(|frame| frame.rgba == still[0].rgba));
     assert!(
         skipped >= 3 * 2,
         "frames after the first read the kept draw and resolve, skipping {skipped} passes"
     );
 
-    let (moving, skipped) = frames(json!("=rgb(frame * 40, 0, 0)"));
+    let (moving, skipped) = frames(shared_material(json!("=rgb(frame * 40, 0, 0)")));
     assert_eq!(skipped, 0, "a material that animates renders every frame");
-    for pair in moving.windows(2) {
+    // A surface shader may read the time, which a still material's then shows.
+    let mut timed = shared_material(json!(RED));
+    timed.0["nodes"][0]["params"]["shader"] = json!(
+        "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    return Surface(vec4<f32>(lumen.time, 0.0, 0.0, 1.0), 0.0, 1.0, material.normal, vec3<f32>(0.0));
+}"
+    );
+    let (timed, timed_skipped) = frames(timed);
+    assert_eq!(timed_skipped, 0, "a surface shader renders every frame");
+    for pair in moving.windows(2).chain(timed.windows(2)) {
         assert!(
             pair[0].pixel(14, CENTER) != pair[1].pixel(14, CENTER)
                 && pair[0].pixel(49, CENTER) != pair[1].pixel(49, CENTER),
@@ -1057,4 +1174,77 @@ fn a_closed_lens_or_one_sample_draws_a_pinhole_and_an_open_lens_blurs_what_is_ou
         "the card's matte blurs with its colour: {}",
         card(CENTER + 1)
     );
+}
+
+#[test]
+fn an_open_lens_blurs_a_highlight_at_its_full_brightness_and_keeps_an_unlit_rasters_colours() {
+    // A light 20 times brighter than white, 4 pixels across and out of focus, in front of an unlit
+    // plane showing a gradient, in focus and filling the view. The plane is half opaque and glows,
+    // so that much of it is brighter than its alpha covers. Surface shaders may set both glows.
+    let glow = |emissive: &str| {
+        format!(
+            "fn surface(in: SurfaceInput, material: Surface) -> Surface {{
+    var out = material;
+    out.emissive = {emissive};
+    return out;
+}}"
+        )
+    };
+    let scene = |camera: Value, shaded: bool| {
+        let white = [255, 255, 255, 255];
+        let (light_material, plate_material) = match shaded {
+            true => (
+                json!({ "color": white, "shader": glow("vec3<f32>(20.0)") }),
+                json!({ "unlit": true, "opacity": 0.5, "shader": glow("material.base_color.rgb") }),
+            ),
+            false => (
+                json!({ "color": white, "emissive": 20 }),
+                json!({ "unlit": true, "opacity": 0.5, "emissive": 1 }),
+            ),
+        };
+        render_3d_with(
+            json!({ "tone_mapping": "aces" }),
+            vec![
+                material(11, light_material),
+                with_material(
+                    json!({ "id": 1, "type": "shape_3d", "params": {
+                        "size": [0.016, 0.016, 0.01], "position": [0, 0, 3.5] } }),
+                    11,
+                ),
+                plate(10),
+                material(12, plate_material),
+                with_material(plane(2, 10, json!({ "width": 0.875 })), 12),
+                json!({ "id": 3, "type": "camera_3d", "params": {
+                    "fov": 10, "position": [0, 0, 5], "focus_distance": 5, "f_stop": camera } }),
+                merge(4, &[1, 2, 3], json!({})),
+            ],
+        )
+    };
+    let gpu = gpu();
+    let media = gradient();
+    for shaded in [false, true] {
+        let draw = |f_stop: f64| {
+            let scene = scene(json!(f_stop), shaded).into();
+            gpu.with_renderer(|renderer| render(renderer, &scene, 0.0, &media))
+        };
+        let (pinhole, lens) = (draw(0.0), draw(2.0));
+        for (x, y) in [(4, 4), (60, 8), (8, 60), (56, 56)] {
+            let (sharp, blurred) = (pinhole.pixel(x, y), lens.pixel(x, y));
+            assert!(
+                sharp.iter().zip(blurred).all(|(&a, b)| a.abs_diff(b) <= 1),
+                "the plane at ({x}, {y}) is {blurred:?} through the lens, {sharp:?} through a pinhole"
+            );
+        }
+        for x in [CENTER - 4, CENTER + 4] {
+            assert!(
+                pinhole.pixel(x, CENTER)[..3].iter().any(|&c| c < 200),
+                "the light is sharp through a pinhole"
+            );
+            let glow = lens.pixel(x, CENTER);
+            assert!(
+                glow.iter().all(|&c| c >= 250),
+                "the blurred light is white at ({x}, {CENTER}): {glow:?}"
+            );
+        }
+    }
 }

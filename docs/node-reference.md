@@ -1011,7 +1011,7 @@ Inputs:
 
 Params:
 
-- **`shader`** (string; default `""`) WGSL compute shader, or `shader:<name>` for the composition's `shaders` entry of that name. Its entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude provides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`, `render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and `camera_position`. A source is at most 262144 bytes (256 KiB).
+- **`shader`** (string; default `""`) WGSL compute shader, or `shader:<name>` for the composition's `shaders` entry of that name. Its entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude provides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`, `render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and `camera_position`. A source is at most 262144 bytes (256 KiB). A literal source that can't read `time` or `frame` is drawn once while its inputs and uniforms hold still.
 - **`uniforms`** ([shaderUniforms](#type-shaderuniforms); default `{}`; literal as a whole) Uniform struct field values by name; unset fields are zero. A field of type `array<vec3<f32>, N>` or `array<vec4<f32>, N>` (WGSL's uniform layout has a 16-byte element stride, so pack scalars into a `vec4`) takes a list of at most `N` values, each anything the element type takes; elements left out are zero.
 
 ## `zoom_blur`
@@ -1238,21 +1238,25 @@ Category: scene. Output: scene.
 
 Params:
 
-- **`cast_shadows`** (boolean; default `false`) Casts shadows from objects that block it onto those behind them. A scene draws shadows for its first 8 lights that cast them, in the order its scene inputs are wired, and warns about the rest. A spot light's shadows reach 170° across at most.
+- **`cast_shadows`** (boolean; default `false`) Casts shadows from objects that block it onto those behind them. A scene draws shadows for its first 8 lights that cast them, in the order its scene inputs are wired, and warns about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast from its centre over as much of what is in front of it as the camera sees, up to 170° across, as sharp as `shadow_softness` says rather than softer for a larger light.
 - **`color`** ([color](#type-color); default `[255,255,255,255]`) Light colour.
-- **`intensity`** (number, at least 0; default `3`) Unitless brightness multiplier; point and spot lights fall off with the square of distance.
-- **`light`** (`"directional"` | `"point"` | `"spot"` | `"ambient"`; default `"directional"`; literal only) Kind of light.
+- **`height`** (number, at least 0; default `1`) A rect light's height along its Y, in world units.
+- **`intensity`** (number, at least 0; default `3`) Unitless brightness multiplier; point and spot lights fall off with the square of distance. A rect light's is spread over its area, so from afar it lights what is in front of it as a point light of the same intensity does, whatever its size.
+- **`light`** (`"directional"` | `"point"` | `"spot"` | `"ambient"` | `"rect"`; default `"directional"`; literal only) Kind of light.
 - **`position`** ([number, number, number]; default `[0,0,0]`) Position in world units along X, Y and Z, in the parent's space.
-- **`range`** (number, at least 0; default `0`) Distance past which a point or spot light has no effect; 0 is unlimited.
+- **`range`** (number, at least 0; default `0`) Distance past which a point, spot or rect light has no effect; 0 is unlimited.
 - **`rotation`** ([number, number, number]; default `[-45,30,0]`) Rotation in degrees about X, Y and Z, applied as yaw about Y, then pitch about the turned X, then roll about the turned Z.
 - **`shadow_distance`** (number, at least 0.01; default `50`) How far from the camera, along its view, a directional light's shadows reach, fading out over the last tenth. Its shadow map spreads over what the camera sees of the scene up to here, so a larger distance trades sharpness for reach; a scene the camera sees nearer keeps its full sharpness.
 - **`shadow_softness`** (number, at least 0; default `0.02`) Width in world units over which shadow edges blur, up to 16 texels of the light's shadow map, which is up to 4096 texels across and shared among the shadow-casting lights. A wider blur costs no more to draw.
 - **`spot_angle`** (number, 0 to 179; default `45`) Full angle of a spot light's cone in degrees.
 - **`spot_softness`** (number, 0 to 1; default `0.2`) Fraction of a spot light's cone, from its edge, that fades out.
+- **`width`** (number, at least 0; default `1`) A rect light's width along its X, in world units, whatever the scale it is placed with.
 
 ## `material_3d`
 
-How a surface responds to light, for the 3D objects it is wired into through their `material` input. One `material_3d` can be wired to any number of objects, which then share its params, so changing it changes them all. Every param but `alpha_mode` takes an expression. Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through the model's first texture coordinates, lit and shadowed like the rest of the surface, and filtered as an image plane's source is unless `sampling` is `nearest`. Its alpha counts where the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`, `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a `projector`; an `image_plane_3d` shows its own source and fails with either.
+How a surface responds to light, for the 3D objects it is wired into through their `material` input. One `material_3d` can be wired to any number of objects, which then share its params, so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression. Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through the model's first texture coordinates, lit and shadowed like the rest of the surface, and filtered as an image plane's source is unless `sampling` is `nearest`. Its alpha counts where the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`, `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a `projector`; an `image_plane_3d` shows its own source and fails with either.
+
+`roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same texture coordinates and as `sampling` says, with or without a `texture`. With a `projector` they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores. The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
 
 A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d` would choose it, in place of texture coordinates, so it shows on any object but an image plane, `instance_3d` copies included. Each point of the surface takes the texel the projector sees it at: the texture fills the projector's view at the texture's own aspect ratio, with the camera's `fov` or `ortho_height`, `near` and `far`. Faces turned away from the projector, points outside its view and, with `projector_occlusion`, points it can't see show `color` alone. The projector stands where its own scene places it, whatever places the objects, at the frame being drawn, so a moving camera moves the projection: a plate projected onto geometry wants a still `camera_3d` of its own, apart from the camera the scene is drawn from. A `projector` without a `texture` fails `check`.
 
@@ -1264,6 +1268,9 @@ Inputs:
 
 - `texture`: raster, optional
 - `projector`: scene, optional
+- `roughness_map`: raster, optional
+- `metallic_map`: raster, optional
+- `normal_map`: raster, optional
 
 Params:
 
@@ -1273,13 +1280,16 @@ Params:
 - **`color`** ([color](#type-color); default `[255,255,255,255]`) Base colour, which multiplies the `texture` on a shape or model and the raster on an image plane.
 - **`double_sided`** (boolean; default `false`) Draws the back of each face too.
 - **`emissive`** (number, at least 0; default `0`) Light the surface gives off on its own, as a multiple of its base colour.
-- **`metallic`** (number, 0 to 1; default `0`) 0 is a dielectric such as plastic, 1 a bare metal.
+- **`metallic`** (number, 0 to 1; default `0`) 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a map does nothing at the default of 0: set this to 1 to let the map decide.
+- **`normal_scale`** (number; default `1`) How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says.
 - **`opacity`** (number, 0 to 1; default `1`) Opacity multiplier. With `alpha_mode` `blend`, anything below 1 is drawn blended, after opaque objects.
 - **`projector_occlusion`** (boolean; default `true`) With a `projector` wired, surfaces the projector can't see, behind surfaces that cast shadows, show the colour alone.
 - **`receive_shadows`** (boolean; default `true`) Darkens where shadows fall on it. An unlit surface shows them as `unlit_shadows` says.
-- **`roughness`** (number, 0 to 1; default `0.5`) 0 is a mirror finish, 1 fully diffuse.
-- **`sampling`** (`"nearest"` | `"linear"`; default `"linear"`) How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each pixel the one texel under it at any size, for pixel art.
+- **`roughness`** (number, 0 to 1; default `0.5`) 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to let the map decide.
+- **`sampling`** (`"nearest"` | `"linear"`; default `"linear"`) How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest` gives each pixel the one texel under it at any size, for pixel art.
+- **`shader`** (string not an expression; default `""`; literal only) A WGSL surface shader, or `shader:<name>` for the composition's `shaders` entry of that name. It defines `fn surface(in: SurfaceInput, material: Surface) -> Surface`, which runs after the params, `texture` and maps are read and before the surface is lit, in every pass that draws the surface. It declares no bindings or entry points, may declare one `var<uniform>` of a struct it declares, and reads `lumen.time`, `lumen.frame` and `lumen.resolution`. Empty draws the material as it is. Unlike the other params it can't be an expression, and a `shadow_catcher` can't have one. A source is at most 262144 bytes (256 KiB).
 - **`shadow_catcher`** (boolean; default `false`) Shows nothing but the shadows falling on it, as transparent black that darkens what the render is composited over by as much light as the shadows take away, times the colour's alpha, the opacity and, on an image plane, its raster's alpha, whatever `unlit` says. It shows none of its colours, hides what is behind it wherever that alpha isn't 0, and casts no shadows, so a ground plane catching a model's shadow can stand in for the floor of 2D footage behind it.
+- **`uniforms`** ([shaderUniforms](#type-shaderuniforms); default `{}`; literal as a whole) The surface shader's uniform struct field values by name, as `wgsl_shader`'s `uniforms` takes them; unset fields are zero. Colours arrive in linear light.
 - **`unlit`** (boolean; default `false`) Shows the base colour as is, ignoring lights.
 - **`unlit_shadows`** (number, 0 to 1; default `0`) How much an unlit surface darkens where shadows fall on it, from 0, which shows none, to 1, where a fully shadowed point is black. Lit surfaces ignore it, as do surfaces that don't receive shadows.
 
@@ -1392,9 +1402,11 @@ Outputs beside `output`, which a connection's `from_port` names:
 
 Params:
 
+- **`ambient_occlusion`** (number, 0 to 1; default `0`) How much corners, creases and the ground under objects darken where nearby surfaces keep out the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as they do. It is found from what the camera sees, so things out of view or behind others hide none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light reaches by itself and ignores it.
+- **`ambient_occlusion_radius`** (number, at least 0; default `0.5`) How far away, in world units, a surface can be and still hide light with `ambient_occlusion`.
 - **`depth_far`** (number, at least 0; default `0`) Distance from the camera, in world units, that `depth` output maps to 1, and past which it stays 1. 0 uses the camera's `far`, which spreads the 0 to 1 range thin over a scene much nearer than it.
 - **`depth_near`** (number, at least 0; default `0`) Distance from the camera, in world units, that `depth` output maps to 0. 0 uses the camera's `near`.
-- **`dof_samples`** (integer, 1 to 64; default `16`) Views through the camera's lens averaged for its depth of field, each a draw of the scene at the supersampled size: more is a smoother blur. Does nothing while the camera's `f_stop` is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the centre of the lens, sharp.
+- **`dof_samples`** (integer, 1 to 64; default `16`) Views through the camera's lens averaged for its depth of field, each a draw of the scene at the supersampled size: more is a smoother blur. They are averaged as light and then tone mapped, so a highlight brighter than white blurs at its full brightness, while unlit rasters and the fog keep their colours. Does nothing while the camera's `f_stop` is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the centre of the lens, sharp.
 - **`environment`** (number, at least 0; default `1`) Brightness of the light from all around that surfaces reflect and are lit by: the `environment_map` when one is set, and otherwise a built-in studio of softboxes. 0 turns it off.
 - **`environment_background`** (boolean; default `false`) Shows the environment map behind the scene, through the exposure and tone mapping but not the fog, which makes the output opaque. Shadow catchers darken it.
 - **`environment_background_blur`** (number, 0 to 1; default `0`) How blurred the background is, as a surface of this roughness reflects it: 0 is sharp.
@@ -1406,8 +1418,12 @@ Params:
 - **`height`** (integer, 0 to 4294967295; default `0`; literal only) Output height in pixels. Use 0 to match the composition height.
 - **`mattes`** ([matteNames](#type-mattenames); default `[]`; literal as a whole) The matte names whose objects' coverage the `matte` output holds, in its red, green, blue and alpha channels in turn: at most 4, each listed once, or the render fails. Objects take a name from their `matte` param, or from the `merge_3d`, `instance_3d` or `particles_3d` holding them. A name no object takes leaves its channel 0, with a `scene.matte_unused` warning when the `matte` output is drawn. A connection with `matte` reads one by name into the `mask` of a `merge` or `lens_blur`, and sets its `mask_mode` to the name's channel, as `render.mattes.title` does in TypeScript.
 - **`output`** (`"color"` | `"depth"` | `"normal"` | `"matte"` | `"light"` | `"albedo"`; default `"color"`; literal only) What the default `output` holds: the lit scene, its depth, its normals, its mattes, the light reaching it or its albedo. The `color`, `depth`, `normal`, `matte`, `light` and `albedo` outputs each hold one whatever this is, and one `render_3d` draws all that are read with one walk of the scene, the colour and mattes with one draw of it.
+- **`path_bounces`** (integer, 0 to 16; default `4`) How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone, without reflections.
+- **`path_denoise`** (boolean; default `true`; literal only) Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is installed. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.
+- **`path_samples`** (integer, 1 to 4096; default `64`) Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that grows with it. Halving the noise takes four times as many.
+- **`path_tracing`** (boolean; default `false`; literal only) Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other, light bounces between them, and rect lights cast shadows that soften with distance. It draws the same materials, lights, environment and lens, and antialiases and blurs with `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU or a scene with surface shaders, projected textures or GPU particles, the scene is drawn as it is without, with a `scene.path_tracing_unavailable` warning. The browser preview always draws it that way, without one.
 - **`supersample`** (integer, 1 to 4; default `2`) Renders this many times wider and taller, then averages down, to antialias edges. Shading costs about its square, soft shadows far less: the samples of a pixel share its shadow filter.
-- **`tone_mapping`** (`"none"` | `"aces"` | `"agx"`; default `"none"`; literal only) How light brighter than white is brought into range.
+- **`tone_mapping`** (`"none"` | `"aces"` | `"agx"` | `"neutral"`; default `"neutral"`; literal only) How light brighter than white is brought into range.
 - **`width`** (integer, 0 to 4294967295; default `0`; literal only) Output width in pixels. Use 0 to match the composition width.
 
 ## `shape_3d`

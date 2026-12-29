@@ -312,6 +312,11 @@ export interface Render {
   readonly costMicros: number;
   /** When the render was requested, as RFC 3339 in UTC. */
   readonly createdAt: string;
+  /**
+   * What rendering warned of, once the render has succeeded: each a `Diagnostic` of the runtime
+   * schema. Absent when there was nothing.
+   */
+  readonly diagnostics?: readonly Diagnostic[];
   /** How long rendering took, in milliseconds, once the render has succeeded. */
   readonly durationMs?: number;
   /** Why the render failed or stopped, when `status` is `failed` or `cancelled`. */

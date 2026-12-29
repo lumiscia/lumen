@@ -339,7 +339,10 @@ fn frame_dependent(ast: &ExprNode) -> bool {
                 builtin.reads_frame()
                     || matches!(
                         builtin,
-                        BuiltinFn::Prop | BuiltinFn::TextWidth | BuiltinFn::TextHeight
+                        BuiltinFn::Prop
+                            | BuiltinFn::TextWidth
+                            | BuiltinFn::TextHeight
+                            | BuiltinFn::AudioLevel
                     )
             }
             ExprNode::Literal(_)

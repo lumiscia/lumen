@@ -1,7 +1,7 @@
 use std::fmt::Debug;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::audio::AudioResolver;
+use crate::audio::{AudioResolver, SourceLevels};
 use crate::error::{LumenError, MediaError, MediaFailure, RenderError};
 
 use super::{
@@ -87,6 +87,12 @@ pub trait MediaStore: Send + Sync + Debug {
         kind: FileKind,
     ) -> Result<ResolvedMedia<dyn FileResolver>, MediaError> {
         Err(MediaError::not_served(source, kind.into()))
+    }
+
+    /// What `audio_level` reads of `source` once the store has analysed it. Until then, or
+    /// without it, a call reads 0.
+    fn audio_levels(&self, _source: &str) -> Option<Arc<SourceLevels>> {
+        None
     }
 
     /// Where this store's fonts load. A store whose fonts can differ from another's under one

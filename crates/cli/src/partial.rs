@@ -8,10 +8,10 @@ use anyhow::{Context, Result, anyhow};
 /// Renders to a new file beside `output` and moves it into place only on success, so a failed or
 /// cancelled render keeps any earlier output. A process killed outright leaves the temporary file
 /// behind.
-pub(super) fn render_to_partial(
+pub(super) fn render_to_partial<T>(
     output: &Path,
-    render: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+    render: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let destination = resolve_output_destination(output)?;
     let directory = destination
         .parent()
@@ -43,7 +43,7 @@ pub(super) fn render_to_partial(
         .with_context(|| format!("failed to create a file in {}", directory.display()))?
         .into_temp_path();
 
-    render(&partial)?;
+    let rendered = render(&partial)?;
 
     if let Some(existing) = existing {
         fs::set_permissions(&partial, existing.permissions())
@@ -58,7 +58,7 @@ pub(super) fn render_to_partial(
         .persist(&destination)
         .with_context(|| format!("failed to write output {}", output.display()))?;
     println!("output written to {}", output.display());
-    Ok(())
+    Ok(rendered)
 }
 
 /// The file a render to `output` replaces. Renaming onto a symlink would replace the link, so it
@@ -102,7 +102,7 @@ mod tests {
             names
         };
 
-        let failed = render_to_partial(&output, |partial| {
+        let failed = render_to_partial::<()>(&output, |partial| {
             fs::write(partial, b"partial")?;
             Err(anyhow::anyhow!("render failed"))
         });
@@ -112,7 +112,7 @@ mod tests {
         render_to_partial(&output, |partial| Ok(fs::write(partial, b"first")?)).expect("render");
         assert_eq!(fs::read(&output).expect("output"), b"first");
 
-        let failed = render_to_partial(&output, |partial| {
+        let failed = render_to_partial::<()>(&output, |partial| {
             fs::write(partial, b"partial")?;
             Err(anyhow::anyhow!("render failed"))
         });
@@ -175,7 +175,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing.mp4"), &dangling).expect("link");
 
         for output in [fifo.as_path(), dangling.as_path(), dir.path()] {
-            render_to_partial(output, |_| panic!("must not render {output:?}"))
+            render_to_partial::<()>(output, |_| panic!("must not render {output:?}"))
                 .expect_err("must refuse");
         }
         let error = render_to_partial(&fifo, |_| Ok(())).expect_err("must refuse");

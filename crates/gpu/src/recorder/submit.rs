@@ -5,6 +5,10 @@ use super::{
 };
 use crate::renderer::ValidationScope;
 
+const ENCODER: wgpu::CommandEncoderDescriptor<'static> = wgpu::CommandEncoderDescriptor {
+    label: Some("lumen frame graph"),
+};
+
 /// A render pass kept open at submit so later draws onto the same attachments join it.
 struct OpenRender {
     pass: wgpu::RenderPass<'static>,
@@ -20,11 +24,7 @@ impl Recorder {
         self.finish_program_batch()?;
         let scope = ValidationScope::push(&self.device);
         self.resolve_bind_groups()?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lumen frame graph"),
-            });
+        let mut encoder = self.device.create_command_encoder(&ENCODER);
         let mut compute: Option<wgpu::ComputePass<'static>> = None;
         let mut open: Option<OpenRender> = None;
         let mut offsets = Vec::with_capacity(4);
@@ -185,6 +185,32 @@ impl Recorder {
                         size.as_extent(),
                     );
                 }
+                RecordedPass::RayScene(scene) => {
+                    compute = None;
+                    open = None;
+                    self.build_ray_scene(&mut encoder, *scene);
+                }
+                RecordedPass::Submit => {
+                    compute = None;
+                    open = None;
+                    let next = self.device.create_command_encoder(&ENCODER);
+                    let recorded = std::mem::replace(&mut encoder, next);
+                    self.queue.submit([recorded.finish()]);
+                }
+                RecordedPass::Host(work) => {
+                    compute = None;
+                    open = None;
+                    let next = self.device.create_command_encoder(&ENCODER);
+                    let recorded = std::mem::replace(&mut encoder, next);
+                    let index = self.queue.submit([recorded.finish()]);
+                    self.device
+                        .poll(wgpu::PollType::Wait {
+                            submission_index: Some(index),
+                            timeout: None,
+                        })
+                        .map_err(|error| FrameError::Device(error.to_string()))?;
+                    self.host_work[*work as usize](&self.device, &self.queue)?;
+                }
                 RecordedPass::Clear { texture } => {
                     compute = None;
                     open = None;
@@ -211,6 +237,7 @@ impl Recorder {
         drop(open);
         let submission = self.queue.submit([encoder.finish()]);
         self.stats.passes += self.passes.len() as u64;
+        self.rays.submitted = true;
         scope.finish()?;
         Ok(submission)
     }
@@ -270,6 +297,31 @@ impl Recorder {
         };
         let uniforms = self.uniforms.buffer.as_ref();
         let storage = self.storage.buffer.as_ref();
+        let mut views = Vec::new();
+        let mut buffers = Vec::new();
+        for (_, res) in bindings.as_slice() {
+            match *res {
+                Res::Textures(list) => views.push(
+                    self.texture_lists[list as usize]
+                        .iter()
+                        .map(|tex| self.view(*tex))
+                        .collect::<Vec<_>>(),
+                ),
+                Res::Buffers(list) => buffers.push(
+                    self.buffer_lists[list as usize]
+                        .iter()
+                        .map(|buffer| {
+                            self.buffers[buffer.0 as usize]
+                                .as_ref()
+                                .expect("adopted buffer")
+                                .as_entire_buffer_binding()
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => {}
+            }
+        }
+        let (mut views, mut buffers) = (views.iter(), buffers.iter());
         let entries: Vec<_> = bindings
             .as_slice()
             .iter()
@@ -296,6 +348,13 @@ impl Recorder {
                     Res::Sampler(sampler) => {
                         wgpu::BindingResource::Sampler(&self.samplers[sampler.0 as usize].1)
                     }
+                    Res::Textures(_) => {
+                        wgpu::BindingResource::TextureViewArray(views.next().expect("list"))
+                    }
+                    Res::Buffers(_) => {
+                        wgpu::BindingResource::BufferArray(buffers.next().expect("list"))
+                    }
+                    Res::RayScene(scene) => self.rays.scenes[scene as usize].structure.as_binding(),
                     Res::Buffer(buffer) => self.buffers[buffer.0 as usize]
                         .as_ref()
                         .expect("adopted buffer")

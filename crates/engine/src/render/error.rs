@@ -1,6 +1,8 @@
 use std::{error::Error as StdError, fmt};
 
-use crate::error::LumenError;
+use lumen_gpu::MemoryWatch;
+
+use crate::error::{LumenError, RenderError};
 
 type Source = Box<dyn StdError + Send + Sync + 'static>;
 
@@ -105,6 +107,25 @@ impl Error {
             self.retryable = code == "render.gpu" || transient;
         }
         self
+    }
+
+    /// `result` of a render on the device `memory` watches, or that the GPU ran out of memory once
+    /// it has, which reading a frame back or encoding it reports as something else.
+    pub(crate) fn within_memory<T>(
+        result: Result<T, Self>,
+        memory: &MemoryWatch,
+    ) -> Result<T, Self> {
+        match (memory.exhausted(), &result) {
+            (None, _) => result,
+            (_, Err(error)) if error.code == ErrorCode::Cancelled => result,
+            (_, Err(error)) if error.code.as_str() == "render.out_of_memory" => result,
+            (Some(details), _) => Err(Self::engine(
+                "failed to render",
+                RenderError::OutOfMemory {
+                    details: details.to_string(),
+                },
+            )),
+        }
     }
 
     pub fn code(&self) -> ErrorCode {

@@ -193,6 +193,8 @@ pub struct Artifact {
     /// The file extension, without the dot, that the download is named with.
     pub extension: &'static str,
     pub render_ms: u64,
+    /// The render's warnings, as a client sees them.
+    pub diagnostics: Vec<Value>,
 }
 
 /// A finished render's output on disk. The file is deleted by [`remove`](Self::remove) or when
@@ -352,6 +354,7 @@ impl RenderRecord {
             cost_micros: 0,
             output_bytes: artifact.map(|artifact| artifact.file.size()),
             duration_ms: artifact.map(|artifact| artifact.render_ms),
+            diagnostics: artifact.map_or_else(Vec::new, |artifact| artifact.diagnostics.clone()),
         }
     }
 }

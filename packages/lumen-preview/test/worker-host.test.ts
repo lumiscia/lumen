@@ -245,7 +245,10 @@ const missingNode = {
 /** What the engine lists each test composition needing, by its JSON. */
 const inventories = new Map<string, PreviewInventory>();
 
-/** Declares each source as its kind, and reads it as that kind at node 1's `source`. */
+/**
+ * Declares each source as its kind, and reads it as that kind at node 1's `source`, or sound in
+ * an audio clip.
+ */
 function needs(json: string, assets: [source: string, kind: AssetKind][]) {
   inventories.set(json, {
     assets: Object.fromEntries(assets),
@@ -255,7 +258,15 @@ function needs(json: string, assets: [source: string, kind: AssetKind][]) {
       .map(([source, kind]) => ({
         kinds: [kind],
         source,
-        uses: [{ at: { node: 1, param: "source", type: "node" }, kinds: [kind] }],
+        uses: [
+          {
+            at:
+              kind === "audio"
+                ? { type: "audioClip", track: "t", clip: "c", index: 0 }
+                : { node: 1, param: "source", type: "node" },
+            kinds: [kind],
+          },
+        ],
       })),
   });
 }
@@ -890,30 +901,46 @@ describe("createLumenPreviewWorkerHost", () => {
     expect(calls).toEqual(["inventory A"]);
   });
 
-  it("waits only for sound used to calculate duration and reuses a settled source", async () => {
+  it("waits only for sound that timing or `audio_level` reads, and reuses a settled source", async () => {
     gpuReady.resolve();
     await startWorker();
     needs("A", [
       ["song", "audio"],
+      ["beat", "audio"],
       ["other", "audio"],
     ]);
-    Object.assign(inventories.get("A")!, { timing: { song: ["video", "audio"] } });
-    load(1, "A", ["song", "other"]);
-    await settle();
-    expect(drawn).toEqual([]);
-    const request = sent.find((event) => event.type === "audio-source" && event.source === "song");
-    if (request?.type !== "audio-source") throw new Error("missing song");
-    receive({
-      failure: null,
-      requestId: request.requestId,
-      type: "audio-source-settled",
+    const inventory = inventories.get("A")!;
+    Object.assign(inventory, {
+      media: inventory.media.map((media) =>
+        media.source === "beat"
+          ? {
+              ...media,
+              uses: [{ at: { node: 2, param: "scale", type: "node" }, kinds: ["audio"] }],
+            }
+          : media,
+      ),
+      timing: { song: ["video", "audio"] },
     });
+    load(1, "A", ["song", "beat", "other"]);
     await settle();
+    for (const source of ["song", "beat"]) {
+      expect(drawn).toEqual([]);
+      const request = sent.find(
+        (event) => event.type === "audio-source" && event.source === source,
+      );
+      if (request?.type !== "audio-source") throw new Error(`missing ${source}`);
+      receive({
+        failure: null,
+        requestId: request.requestId,
+        type: "audio-source-settled",
+      });
+      await settle();
+    }
     expect(drawn).toEqual(["A"]);
-    load(2, "A", ["song", "other"]);
+    load(2, "A", ["song", "beat", "other"]);
     await settle();
     expect(calls.filter((call) => call === "load A")).toHaveLength(2);
-    expect(sent.filter((event) => event.type === "audio-source")).toHaveLength(2);
+    expect(sent.filter((event) => event.type === "audio-source")).toHaveLength(3);
   });
 
   it("asks the page for audio, shows the composition without waiting for it, and releases it", async () => {

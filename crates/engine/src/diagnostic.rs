@@ -331,6 +331,16 @@ pub const CODE_DOCS: &[CodeDoc] = &[
         meaning: "A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0.",
     },
     CodeDoc {
+        code: "scene.path_tracing_unavailable",
+        found_by: FoundBy::Render,
+        meaning: "A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized.",
+    },
+    CodeDoc {
+        code: "scene.denoiser_unavailable",
+        found_by: FoundBy::Render,
+        meaning: "A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays.",
+    },
+    CodeDoc {
         code: "scene.model_primitives_skipped",
         found_by: FoundBy::Render,
         meaning: "A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn.",
@@ -449,6 +459,11 @@ pub const CODE_DOCS: &[CodeDoc] = &[
         code: "render.gpu",
         found_by: FoundBy::Render,
         meaning: "The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed.",
+    },
+    CodeDoc {
+        code: "render.out_of_memory",
+        found_by: FoundBy::Render,
+        meaning: "The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once.",
     },
     CodeDoc {
         code: "render.limit",
@@ -719,6 +734,7 @@ fn locate(error: &LumenError, document: &Value) -> (String, Option<NodeId>) {
             | RenderError::TooDeeplyNested { at: place, .. } => at(place, ""),
             RenderError::FrameOutOfRange { .. }
             | RenderError::Gpu { .. }
+            | RenderError::OutOfMemory { .. }
             | RenderError::Limit { .. }
             | RenderError::Internal { .. } => (String::new(), None),
         },

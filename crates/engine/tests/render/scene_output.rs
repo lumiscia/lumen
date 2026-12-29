@@ -10,8 +10,8 @@ use lumen_engine::{
 use serde_json::{Value, json};
 
 use crate::support::scene::{
-    GroundView, Quad, SIZE, declaring, fox, fox_media, light, material, merge, model, model_glb,
-    ortho, texel_png, with_material,
+    GroundView, Quad, SIZE, declaring, fox, fox_media, image, light, material, merge, model,
+    model_glb, ortho, plate, texel_png, with_material,
 };
 use crate::support::{Frame, Scene, TestMedia, gpu, render, render_working_space};
 
@@ -349,21 +349,44 @@ fn normal_output_is_the_normal_a_normal_map_tilts_the_surface_to() {
             quad(0.3, 1, [lean, 0.0, lean]),
         ],
     );
+    // Below them, a shape whose material_3d's normal map, an image, leans it towards +X on the
+    // left and up on the right.
+    let media = image(|x, _| match x < 32 {
+        true => [218, 128, 218, 255],
+        false => [128, 218, 218, 255],
+    });
+    // Above them, a shape whose surface shader leans it up.
+    let up_shader = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    var out = material;
+    out.normal = vec3<f32>(0.0, 0.7071, 0.7071);
+    return out;
+}";
     let nodes = vec![
         model(1, json!({ "source": "card.glb" })),
         ortho(2, json!({})),
-        merge(3, &[1, 2], json!({})),
+        plate(4),
+        material(5, json!({})),
+        with_material(facing(6, [0.0, -1.4, 0.0], [1.2, 1.2], json!({})), 5),
+        material(7, json!({ "shader": up_shader })),
+        with_material(facing(8, [0.0, 1.4, 0.0], [1.2, 1.2], json!({})), 7),
+        merge(3, &[1, 2, 6, 8], json!({})),
     ];
-    let normals = frame(
-        output(json!({ "output": "normal" }), nodes),
-        &TestMedia::default().model("card.glb", glb),
-    );
-    let expected = encoded(Vec3::new(lean, 0.0, lean));
-    for x in [14, 46] {
-        let pixel = normals.pixel(x, 32);
+    let mut scene = output(json!({ "output": "normal" }), nodes);
+    scene = scene.connect([json!({ "from_node": 4, "to_node": 5, "to_port": "normal_map" })]);
+    let normals = frame(scene, &media.model("card.glb", glb));
+    let right = encoded(Vec3::new(lean, 0.0, lean));
+    let up = encoded(Vec3::new(0.0, lean, lean));
+    for ((x, y), expected) in [
+        ((14, 32), right),
+        ((46, 32), right),
+        ((26, 54), right),
+        ((38, 54), up),
+        ((32, 10), up),
+    ] {
+        let pixel = normals.pixel(x, y);
         assert!(
             pixel[3] == 255 && (0..3).all(|c| pixel[c].abs_diff(expected[c]) <= 3),
-            "({x}, 32): expected {expected:?}, got {pixel:?}"
+            "({x}, {y}): expected {expected:?}, got {pixel:?}"
         );
     }
 }
@@ -698,4 +721,69 @@ fn light_is_the_direct_light_after_shadows_and_albedo_the_base_colour() {
         ground.iter().all(|&channel| (channel - 1.0).abs() < 0.002),
         "the shadowed ground's albedo is its white: {ground:?}"
     );
+}
+
+#[test]
+fn a_rect_light_gives_the_irradiance_of_its_form_factor_on_its_side_alone() {
+    use std::f32::consts::PI;
+    let view = GroundView::WHOLE;
+    // 2 by 1 units, of radiance 2.
+    let rect = |view: &GroundView, position: [f32; 3], rotation: [f32; 3]| {
+        let params = json!({ "light": "rect", "intensity": 4, "width": 2, "height": 1,
+                             "position": position, "rotation": rotation });
+        let nodes = view.nodes(vec![light(60, params)], json!({ "output": "light" }));
+        render_working_space(
+            &mut gpu().renderer(),
+            &declaring(json!(nodes)).into(),
+            0.0,
+            &TestMedia::default(),
+        )
+    };
+    // The form factor from a point to a rectangle a unit above it, from its foot out to `x` and
+    // `y`, signed by side.
+    let corner = |x: f32, y: f32| {
+        let (sx, sy) = ((1.0 + x * x).sqrt(), (1.0 + y * y).sqrt());
+        (x / sx * (y / sx).atan() + y / sy * (x / sy).atan()) / (2.0 * PI)
+    };
+    let form_factor = |x: f32, z: f32| {
+        let (x0, x1, z0, z1) = (-1.0 - x, 1.0 - x, -0.5 - z, 0.5 - z);
+        corner(x1, z1) - corner(x0, z1) - corner(x1, z0) + corner(x0, z0)
+    };
+    let world = |pixel: u32| ((pixel as f32 + 0.5) / SIZE.0 as f32 - 0.5) * view.height;
+    // A unit above the ground, its width along X and its height along Z.
+    let down = rect(&view, [0.0, 1.0, 0.0], [-90.0, 0.0, 0.0]);
+    for (x, z) in [(0.0, 0.0), (0.9, 0.4), (1.6, -0.8)] {
+        let (px, py) = view.pixel(x, z);
+        let lit = down[(py * SIZE.0 + px) as usize];
+        let expected = 2.0 * PI * form_factor(world(px), world(py));
+        assert!(
+            lit[..3]
+                .iter()
+                .all(|&channel| (channel - expected).abs() < 0.005 * expected),
+            "under ({x}, {z}): {lit:?}, expected {expected}"
+        );
+    }
+    let up = rect(&view, [0.0, 1.0, 0.0], [90.0, 0.0, 0.0]);
+    assert!(
+        up.iter().all(|texel| texel[..3] == [0.0; 3]),
+        "a rect light lights nothing behind it"
+    );
+
+    // Standing through the ground, a quarter of it above, lighting it right up to its face.
+    let near = GroundView {
+        center: [0.0, 0.0],
+        height: 0.1,
+    };
+    let standing = rect(&near, [0.0, -0.25, 0.0], [0.0; 3]);
+    for distance in [0.002, 0.04] {
+        let (px, py) = near.pixel(0.0, -distance);
+        let lit = standing[(py * SIZE.0 + px) as usize][0];
+        let z = ((py as f32 + 0.5) / SIZE.1 as f32 - 0.5) * near.height;
+        let top = (z * z + 0.25 * 0.25).sqrt();
+        let expected = 2.0 * ((1.0 / -z).atan() - -z / top * (1.0 / top).atan());
+        assert!(
+            (lit - expected).abs() < 0.01 * expected,
+            "{distance} in front: {lit}, expected {expected}"
+        );
+    }
 }

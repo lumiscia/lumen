@@ -295,6 +295,19 @@ pub fn evaluate_builtin(
                 .map(ExpressionValue::Number)
                 .map_err(|what| named(format!("`{name}` has no {what}")))
         }
+        BuiltinFn::AudioLevel => {
+            let (source, band) = crate::audio::level_call(args)
+                .ok_or_else(|| named("`source` and the band must be literals".to_string()))?;
+            let seconds = if args.len() > 1 {
+                number(1)?
+            } else {
+                ctx.time_seconds()
+            };
+            let levels = ctx.media.and_then(|media| media.audio_levels(source));
+            Ok(ExpressionValue::Number(
+                levels.map_or(0.0, |levels| levels.at(band, seconds)),
+            ))
+        }
         BuiltinFn::Noise => Ok(ExpressionValue::Number(noise(
             checked(0, number(0)?)?,
             checked(1, number(1)?)?,
@@ -762,17 +775,20 @@ pub(crate) fn font_style(value: &ExpressionValue) -> Option<TextFontStyle> {
     TextFontStyle::from_expression(value.clone()).ok()
 }
 
-/// `text_width(node(id))` or `text_height(node(id))`.
+/// `text_width(node(id))` or `text_height(node(id))`, or with `text` measured in place of the
+/// node's content: `text_width(node(id), text)`.
 pub fn measure_node(
     builtin: BuiltinFn,
     node_id: NodeId,
+    text: Option<&ExpressionValue>,
     ctx: &ExpressionContext<'_>,
 ) -> crate::Result<ExpressionValue> {
-    Ok(measured(builtin, measure_text_node(node_id, ctx)?))
+    Ok(measured(builtin, measure_text_node(node_id, text, ctx)?))
 }
 
 fn measure_text_node(
     node_id: NodeId,
+    text: Option<&ExpressionValue>,
     ctx: &ExpressionContext<'_>,
 ) -> crate::Result<lumen_text::TextMeasurement> {
     let ctx = &ctx.without_scopes();
@@ -786,7 +802,7 @@ fn measure_text_node(
         .nodes
         .get(&node_id)
         .ok_or_else(|| LumenError::evaluate(format!("text node `{}` not found", node_id.0)))?;
-    let layout = match node {
+    let mut layout = match node {
         NodeKind::Text(text) => text
             .params
             .layout
@@ -805,6 +821,10 @@ fn measure_text_node(
             )));
         }
     };
+    // Spans style parts of the node's own content, so other text takes the node's style alone.
+    if let Some(text) = text {
+        layout.content = TextContent::plain(text.as_string());
+    }
     measure_text_value(ctx, layout.request(&[]))
 }
 

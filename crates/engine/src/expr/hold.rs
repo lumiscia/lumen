@@ -333,13 +333,13 @@ enum Rule {
     Shaped,
     /// Counts from the frame being evaluated.
     ReadsFrame,
-    /// Depends on the fonts loaded.
+    /// Depends on what the host has loaded: fonts, or the levels of a sound.
     Measured,
 }
 
 fn rule(builtin: BuiltinFn) -> Rule {
     match builtin {
-        BuiltinFn::TextWidth | BuiltinFn::TextHeight => Rule::Measured,
+        BuiltinFn::TextWidth | BuiltinFn::TextHeight | BuiltinFn::AudioLevel => Rule::Measured,
         BuiltinFn::Progress | BuiltinFn::Tween => Rule::ReadsFrame,
         BuiltinFn::Min
         | BuiltinFn::Max
@@ -513,9 +513,14 @@ impl Holding<'_, '_> {
                     node_id.0
                 )));
             }
-            Op::MeasureNode(builtin, node_id) => {
+            Op::MeasureNode(builtin, node_id, text) => {
                 self.measured = true;
-                (measure_node(*builtin, *node_id, ctx)?, Hold::at(frame))
+                let text = text.map(|text| self.step(text)).transpose()?;
+                let text = text.map(|text| text.value);
+                (
+                    measure_node(*builtin, *node_id, text.as_ref(), ctx)?,
+                    Hold::at(frame),
+                )
             }
             Op::Data(data) => (plan.data_value(*data, ctx)?, Hold::at(frame)),
         };

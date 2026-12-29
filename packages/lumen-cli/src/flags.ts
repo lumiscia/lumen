@@ -20,6 +20,7 @@ export const flags = {
     "qp",
     "quality",
     "quality-config",
+    "report",
     "scale",
   ],
   check: ["assets", "font-dir", "format", "media-root"],
@@ -32,6 +33,7 @@ export const flags = {
     "max-text-glyphs",
     "media-root",
     "output",
+    "report",
     "width",
   ],
 } as const;

@@ -14,6 +14,7 @@
 mod arena;
 mod pool;
 mod program;
+mod rays;
 mod submit;
 
 use std::{hash::Hash, sync::Arc};
@@ -27,6 +28,7 @@ pub use program::{
     RenderTargetSpec,
 };
 use program::{PendingProgram, ProgramKey, ProgramSlot, StaticShader};
+pub use rays::{MeshInstance, TriangleMesh};
 
 type Result<T, E = FrameError> = std::result::Result<T, E>;
 
@@ -47,11 +49,17 @@ pub enum FrameError {
     Misuse(String),
     /// The device refused what the recorder built or submitted.
     Device(String),
+    /// Work outside the recorder had no memory left for the frame. The renderer's
+    /// [`MemoryWatch`](crate::MemoryWatch) notes when its own device has none.
+    OutOfMemory(String),
 }
 
 impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::TooLarge(details) | Self::Misuse(details) | Self::Device(details)) = self;
+        let (Self::TooLarge(details)
+        | Self::Misuse(details)
+        | Self::Device(details)
+        | Self::OutOfMemory(details)) = self;
         f.write_str(details)
     }
 }
@@ -91,7 +99,7 @@ const SWEEP_FRAMES: u64 = 60;
 /// Programs built from runtime shader source that stay cached.
 const MAX_DYNAMIC_PROGRAMS: usize = 64;
 /// Most bindings a pass can have.
-pub const MAX_PASS_BINDINGS: usize = 36;
+pub const MAX_PASS_BINDINGS: usize = 39;
 const BUMP_ALIGNMENT: u32 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,10 +141,22 @@ pub struct BufRef(u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Res {
     Tex(TexRef),
-    Uniform { offset: u32, size: u32 },
-    Storage { offset: u32, size: u32 },
+    Uniform {
+        offset: u32,
+        size: u32,
+    },
+    Storage {
+        offset: u32,
+        size: u32,
+    },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    /// Buffers from [`Recorder::buffer_list`], bound as an array.
+    Buffers(u32),
+    /// Textures from [`Recorder::texture_list`], bound as an array.
+    Textures(u32),
+    /// A scene from [`Recorder::ray_scene`].
+    RayScene(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +166,9 @@ enum KeyRes {
     Storage { offset: u32, size: u32 },
     Sampler(SamplerRef),
     Buffer(BufRef),
+    Buffers(u32),
+    Textures(u32),
+    RayScene(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +218,9 @@ impl PassBindings {
                     Res::Storage { offset, size } => KeyRes::Storage { offset, size },
                     Res::Sampler(sampler) => KeyRes::Sampler(sampler),
                     Res::Buffer(buffer) => KeyRes::Buffer(buffer),
+                    Res::Buffers(list) => KeyRes::Buffers(list),
+                    Res::Textures(list) => KeyRes::Textures(list),
+                    Res::RayScene(scene) => KeyRes::RayScene(scene),
                 },
             );
         }
@@ -241,15 +267,23 @@ enum RecordedPass {
     Clear {
         texture: TexRef,
     },
+    /// Builds one of the frame's ray scenes.
+    RayScene(u32),
+    /// Submits the passes before it apart from those after it.
+    Submit,
+    /// Runs one of the frame's `host_work` once the passes before it have finished.
+    Host(u32),
 }
 
 impl RecordedPass {
     /// Calls `visit` with every texture the pass reads or writes.
-    fn textures_mut(&mut self, mut visit: impl FnMut(&mut TexRef)) {
+    fn textures_mut(&mut self, lists: &mut [Vec<TexRef>], mut visit: impl FnMut(&mut TexRef)) {
         let mut bound = |bindings: &mut PassBindings| {
             for (_, res) in &mut bindings.entries[..bindings.count as usize] {
-                if let Res::Tex(tex) = res {
-                    visit(tex);
+                match res {
+                    Res::Tex(tex) => visit(tex),
+                    Res::Textures(list) => lists[*list as usize].iter_mut().for_each(&mut visit),
+                    _ => {}
                 }
             }
         };
@@ -279,6 +313,7 @@ impl RecordedPass {
                 visit(destination);
             }
             Self::Clear { texture } => visit(texture),
+            Self::RayScene(_) | Self::Submit | Self::Host(_) => {}
         }
     }
 }
@@ -305,7 +340,14 @@ pub struct RecorderStats {
     pub external_copies: u64,
 }
 
+/// Work outside the recorder on what the passes before it left, or why it failed.
+pub type HostWork = Box<dyn Fn(&wgpu::Device, &wgpu::Queue) -> Result<()> + Send + Sync>;
+
 pub struct Recorder {
+    denoiser: crate::DenoiserSource,
+    host_work: Vec<HostWork>,
+    rays: rays::Structures,
+    trusted_ray_queries: Vec<&'static str>,
     #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
     pipeline_cache: Option<wgpu::PipelineCache>,
     device: wgpu::Device,
@@ -326,6 +368,8 @@ pub struct Recorder {
     /// Programs of `'static` shaders by their source. A `'static` shader isn't guaranteed one
     /// address, so a second key for the same program finds it here.
     static_shaders: foldhash::HashMap<&'static str, StaticShader>,
+    /// The modules of runtime sources that render programs are built from, by the sources' hash.
+    dynamic_modules: foldhash::HashMap<u64, wgpu::ShaderModule>,
     /// Whether program misses queue into `pending_programs` to compile in parallel at
     /// [`Self::finish_program_batch`].
     batching_programs: bool,
@@ -334,6 +378,9 @@ pub struct Recorder {
     overrides: PipelineOverrides,
     samplers: Vec<(u64, wgpu::Sampler)>,
     buffers: Vec<Option<Arc<wgpu::Buffer>>>,
+    /// The frame's lists bound as arrays, each by one pass.
+    buffer_lists: Vec<Vec<BufRef>>,
+    texture_lists: Vec<Vec<TexRef>>,
     uniforms: Arena,
     storage: Arena,
     groups: Vec<Option<(wgpu::BindGroup, u64)>>,
@@ -347,7 +394,8 @@ pub struct Recorder {
 impl Recorder {
     /// Records on the renderer's device with its cache of built-in pipelines.
     pub fn for_renderer(renderer: &crate::Renderer) -> Self {
-        let recorder = Self::new(renderer.device.clone(), renderer.queue.clone());
+        let mut recorder = Self::new(renderer.device.clone(), renderer.queue.clone());
+        recorder.denoiser.clone_from(&renderer.denoiser);
         #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
         let recorder = Self {
             pipeline_cache: renderer.pipeline_cache.clone(),
@@ -367,6 +415,18 @@ impl Recorder {
         }
     }
 
+    /// Compiles `shader` without tracking whether each of its ray queries was initialized, which
+    /// makes tracing rays several times slower.
+    ///
+    /// # Safety
+    ///
+    /// `shader` must initialize every ray query before it uses it.
+    pub unsafe fn trust_ray_queries(&mut self, shader: &'static str) {
+        if !self.trusted_ray_queries.contains(&shader) {
+            self.trusted_ray_queries.push(shader);
+        }
+    }
+
     pub fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
         let limits = device.limits();
         Self {
@@ -374,6 +434,10 @@ impl Recorder {
             queue,
             #[cfg(all(target_os = "linux", feature = "pipeline-cache"))]
             pipeline_cache: None,
+            denoiser: Default::default(),
+            host_work: Vec::new(),
+            rays: Default::default(),
+            trusted_ray_queries: Vec::new(),
             frame: 0,
             entries: Vec::new(),
             free_slots: Vec::new(),
@@ -386,11 +450,14 @@ impl Recorder {
             programs: Vec::new(),
             program_keys: foldhash::HashMap::default(),
             static_shaders: foldhash::HashMap::default(),
+            dynamic_modules: foldhash::HashMap::default(),
             batching_programs: false,
             pending_programs: Vec::new(),
             overrides: &[],
             samplers: Vec::new(),
             buffers: Vec::new(),
+            buffer_lists: Vec::new(),
+            texture_lists: Vec::new(),
             uniforms: Arena::new(
                 "lumen frame graph uniforms",
                 wgpu::BufferUsages::UNIFORM,
@@ -414,6 +481,10 @@ impl Recorder {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    pub fn denoiser(&self) -> &crate::DenoiserSource {
+        &self.denoiser
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
@@ -457,6 +528,16 @@ impl Recorder {
         self.abort_program_batch();
         self.frame += 1;
         self.passes.clear();
+        self.host_work.clear();
+        if !self.rays.scenes.is_empty() {
+            self.forget_ray_scenes();
+            self.purge_groups(|res| matches!(res, KeyRes::RayScene(_)));
+        }
+        if !self.buffer_lists.is_empty() || !self.texture_lists.is_empty() {
+            self.buffer_lists.clear();
+            self.texture_lists.clear();
+            self.purge_groups(|res| matches!(res, KeyRes::Buffers(_) | KeyRes::Textures(_)));
+        }
         self.frame_textures.clear();
         self.largest_texture = Size::new(0, 0);
         self.uniforms.cpu.clear();
@@ -543,8 +624,21 @@ impl Recorder {
         );
     }
 
-    /// `draw_with_depth` into `targets`, the first and then those a program made with as many
+    /// `draw` into `targets`, the first and then those a program made with as many
     /// `RenderTargetSpec::extra_targets` writes, all of one size and loaded by `load`.
+    pub fn draw_targets(
+        &mut self,
+        program: ProgramRef,
+        bindings: &[(u32, Res)],
+        targets: &[TexRef],
+        load: TargetLoad,
+        vertices: u32,
+        instances: u32,
+    ) {
+        self.push_targets(program, bindings, targets, load, None, vertices, instances);
+    }
+
+    /// `draw_with_depth` into `targets`, as `draw_targets` draws into them.
     #[allow(clippy::too_many_arguments, reason = "a draw's flat inputs")]
     pub fn draw_targets_with_depth(
         &mut self,
@@ -554,6 +648,28 @@ impl Recorder {
         load: TargetLoad,
         depth: TexRef,
         depth_load: TargetLoad,
+        vertices: u32,
+        instances: u32,
+    ) {
+        self.push_targets(
+            program,
+            bindings,
+            targets,
+            load,
+            Some((depth, depth_load)),
+            vertices,
+            instances,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "a draw's flat inputs")]
+    fn push_targets(
+        &mut self,
+        program: ProgramRef,
+        bindings: &[(u32, Res)],
+        targets: &[TexRef],
+        load: TargetLoad,
+        depth: Option<(TexRef, TargetLoad)>,
         vertices: u32,
         instances: u32,
     ) {
@@ -573,7 +689,7 @@ impl Recorder {
             target: Some(target),
             extra,
             load,
-            depth: Some((depth, depth_load)),
+            depth,
             vertices,
             instances,
             viewport: None,
@@ -615,10 +731,32 @@ impl Recorder {
         BufRef(self.buffers.len() as u32 - 1)
     }
 
+    pub fn buffer_size(&self, buffer: BufRef) -> u64 {
+        self.buffers[buffer.0 as usize]
+            .as_ref()
+            .expect("adopted buffer")
+            .size()
+    }
+
     /// Lets go of an adopted buffer and the bind groups holding it.
     pub fn forget_buffer(&mut self, buffer: BufRef) {
+        self.rays
+            .meshes
+            .retain(|mesh, _| mesh.vertices != buffer && mesh.indices != buffer);
         self.buffers[buffer.0 as usize] = None;
         self.purge_groups(|res| matches!(res, KeyRes::Buffer(held) if *held == buffer));
+    }
+
+    /// `buffers`, to bind as an array in one pass of this frame.
+    pub fn buffer_list(&mut self, buffers: Vec<BufRef>) -> Res {
+        self.buffer_lists.push(buffers);
+        Res::Buffers(self.buffer_lists.len() as u32 - 1)
+    }
+
+    /// `textures`, to bind as an array in one pass of this frame.
+    pub fn texture_list(&mut self, textures: Vec<TexRef>) -> Res {
+        self.texture_lists.push(textures);
+        Res::Textures(self.texture_lists.len() as u32 - 1)
     }
 
     pub fn copy(&mut self, source: TexRef, destination: TexRef, origin: [u32; 2], size: Size) {
@@ -634,6 +772,20 @@ impl Recorder {
     pub fn clear(&mut self, texture: TexRef) {
         self.stats.clears += 1;
         self.passes.push(RecordedPass::Clear { texture });
+    }
+
+    /// Submits the passes recorded so far apart from the rest of the frame. A driver resets a
+    /// device whose one submission runs for seconds, so passes that long go in several.
+    pub fn split_submission(&mut self) {
+        self.passes.push(RecordedPass::Submit);
+    }
+
+    /// Runs `work` between the passes recorded so far, which have finished by then, and the rest of
+    /// the frame.
+    pub fn host_work(&mut self, work: HostWork) {
+        self.passes
+            .push(RecordedPass::Host(self.host_work.len() as u32));
+        self.host_work.push(work);
     }
 
     pub fn pass_count(&self) -> usize {

@@ -368,7 +368,7 @@ export const expressionBuiltins = [
         "name": "line_height"
       }
     ],
-    "doc": "Laid-out height of a string as a `text` node with these params draws it, e.g. `text_height('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_height(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included.",
+    "doc": "Laid-out height of a string as a `text` node with these params draws it, e.g. `text_height('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_height(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included. `text_height(node(id), text)` measures `text` as if it were that node's content, e.g. the words of a caption said so far; spans style parts of the node's own content, so `text` takes the node's params alone.",
     "maxArgs": 8,
     "minArgs": 1,
     "name": "text_height",
@@ -409,7 +409,7 @@ export const expressionBuiltins = [
         "name": "line_height"
       }
     ],
-    "doc": "Laid-out width of a string as a `text` node with these params draws it, e.g. `text_width('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_width(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included.",
+    "doc": "Laid-out width of a string as a `text` node with these params draws it, e.g. `text_width('Sale', 64, 0, 'Inter', 900, 'italic')`. Left-out params take the `text` node's defaults, `font_style` is `'normal'`, `'italic'` or `'oblique'`, and `line_height` is in pixels, 0 for 1.2 × the font size. `text_width(node(id))` measures a `text` or `text_2d` node with all its params, a `text` node's spans and `font_features` included. `text_width(node(id), text)` measures `text` as if it were that node's content, e.g. the words of a caption said so far; spans style parts of the node's own content, so `text` takes the node's params alone.",
     "maxArgs": 8,
     "minArgs": 1,
     "name": "text_width",
@@ -863,6 +863,31 @@ export const expressionBuiltins = [
     "maxArgs": 1,
     "minArgs": 1,
     "name": "media_frames",
+    "returns": "number"
+  },
+  {
+    "args": [
+      {
+        "kind": "string",
+        "name": "source"
+      },
+      {
+        "kind": "number",
+        "name": "time"
+      },
+      {
+        "kind": "number",
+        "name": "low_hz"
+      },
+      {
+        "kind": "number",
+        "name": "high_hz"
+      }
+    ],
+    "doc": "How loud the audio or video asset `source` is `time` seconds into it, from 0 to 1: the RMS of its sound over 50 ms centred on `time`, divided by that of its loudest 50 ms in the same band. `time` defaults to `time`; it counts in the source, so a clip that starts 2 s in reads `audio_level('music', time - 2)`. `low_hz` and `high_hz` limit it to a frequency band, as in `audio_level('music', time, 30, 150)` for a kick drum, and default to the whole range. Silence and times outside the source give 0. `source`, `low_hz` and `high_hz` are literals, and each source is analysed once before the first frame. Not in timing or audio expressions.",
+    "maxArgs": 4,
+    "minArgs": 1,
+    "name": "audio_level",
     "returns": "number"
   },
   {
@@ -1427,6 +1452,7 @@ export const expressionReservedNames = [
   "media_height",
   "media_fps",
   "media_frames",
+  "audio_level",
   "in_quad",
   "out_quad",
   "in_out_quad",
@@ -1697,7 +1723,7 @@ export type LensDistortionDirection = LensDirection;
 export type LensDistortionEdge = EdgeMode;
 export type LensDistortionFit = LensFit;
 export type LensFit = "none" | "fill";
-export type Light3dKind = "directional" | "point" | "spot" | "ambient";
+export type Light3dKind = "directional" | "point" | "spot" | "ambient" | "rect";
 export type Light3dLight = Light3dKind;
 export type MaskMode = "alpha" | "luma" | "red" | "green" | "blue";
 export type Material3dAlphaMode = MaterialAlphaMode;
@@ -1908,7 +1934,7 @@ export type Timeline = {
   readonly duration_frames: ExpressionValue<number>;
   readonly fps?: number;
 };
-export type ToneMapping = "none" | "aces" | "agx";
+export type ToneMapping = "none" | "aces" | "agx" | "neutral";
 export type TransformSampling = RasterSampling;
 export type ZoomBlurEdge = EdgeMode;
 
@@ -3042,18 +3068,26 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
     /**
      * Casts shadows from objects that block it onto those behind them. A scene draws shadows for
      * its first 8 lights that cast them, in the order its scene inputs are wired, and warns
-     * about the rest. A spot light's shadows reach 170° across at most.
+     * about the rest. A spot light's shadows reach 170° across at most. A rect light's are cast
+     * from its centre over as much of what is in front of it as the camera sees, up to 170°
+     * across, as sharp as `shadow_softness` says rather than softer for a larger light.
      */
     readonly cast_shadows?: ExpressionValue<boolean>;
     /** Light colour. */
     readonly color?: ExpressionValue<Color>;
-    /** Unitless brightness multiplier; point and spot lights fall off with the square of distance. */
+    /** A rect light's height along its Y, in world units. */
+    readonly height?: ExpressionValue<number>;
+    /**
+     * Unitless brightness multiplier; point and spot lights fall off with the square of distance.
+     * A rect light's is spread over its area, so from afar it lights what is in front of it as
+     * a point light of the same intensity does, whatever its size.
+     */
     readonly intensity?: ExpressionValue<number>;
     /** Kind of light. */
     readonly light?: Light3dKind;
     /** Position in world units along X, Y and Z, in the parent's space. */
     readonly position?: ExpressionValue<Vec3>;
-    /** Distance past which a point or spot light has no effect; 0 is unlimited. */
+    /** Distance past which a point, spot or rect light has no effect; 0 is unlimited. */
     readonly range?: ExpressionValue<number>;
     /**
      * Rotation in degrees about X, Y and Z, applied as yaw about Y, then pitch about the turned
@@ -3077,13 +3111,15 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
     readonly spot_angle?: ExpressionValue<number>;
     /** Fraction of a spot light's cone, from its edge, that fades out. */
     readonly spot_softness?: ExpressionValue<number>;
+    /** A rect light's width along its X, in world units, whatever the scale it is placed with. */
+    readonly width?: ExpressionValue<number>;
   };
 }
 
 /**
  * How a surface responds to light, for the 3D objects it is wired into through their `material`
  * input. One `material_3d` can be wired to any number of objects, which then share its params,
- * so changing it changes them all. Every param but `alpha_mode` takes an expression.
+ * so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
  * Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
  * an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
  * `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through
@@ -3092,6 +3128,15 @@ export interface Light3dNode extends CompositionNodeBase<"light_3d"> {
  * the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`,
  * `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
  * `projector`; an `image_plane_3d` shows its own source and fails with either.
+ * 
+ * `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+ * texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+ * they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+ * `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+ * writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+ * The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+ * `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+ * image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
  * 
  * A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
  * would choose it, in place of texture coordinates, so it shows on any object but an image
@@ -3136,8 +3181,13 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
     readonly double_sided?: ExpressionValue<boolean>;
     /** Light the surface gives off on its own, as a multiple of its base colour. */
     readonly emissive?: ExpressionValue<number>;
-    /** 0 is a dielectric such as plastic, 1 a bare metal. */
+    /**
+     * 0 is a dielectric such as plastic, 1 a bare metal. A `metallic_map` multiplies it, so a
+     * map does nothing at the default of 0: set this to 1 to let the map decide.
+     */
     readonly metallic?: ExpressionValue<number>;
+    /** How far `normal_map` tilts the surface: 0 leaves it flat, 1 tilts it as the map says. */
+    readonly normal_scale?: ExpressionValue<number>;
     /**
      * Opacity multiplier. With `alpha_mode` `blend`, anything below 1 is drawn blended, after
      * opaque objects.
@@ -3150,13 +3200,27 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
     readonly projector_occlusion?: ExpressionValue<boolean>;
     /** Darkens where shadows fall on it. An unlit surface shows them as `unlit_shadows` says. */
     readonly receive_shadows?: ExpressionValue<boolean>;
-    /** 0 is a mirror finish, 1 fully diffuse. */
+    /**
+     * 0 is a mirror finish, 1 fully diffuse. A `roughness_map` multiplies it: set this to 1 to
+     * let the map decide.
+     */
     readonly roughness?: ExpressionValue<number>;
     /**
-     * How a shape reads its `texture`, as `sampling` on `image_plane_3d`: `nearest` gives each
-     * pixel the one texel under it at any size, for pixel art.
+     * How a shape reads its `texture` and maps, as `sampling` on `image_plane_3d`: `nearest`
+     * gives each pixel the one texel under it at any size, for pixel art.
      */
     readonly sampling?: ExpressionValue<RasterSampling>;
+    /**
+     * A WGSL surface shader, or `shader:<name>` for the composition's `shaders` entry of that
+     * name. It defines `fn surface(in: SurfaceInput, material: Surface) -> Surface`, which runs
+     * after the params, `texture` and maps are read and before the surface is lit, in every pass
+     * that draws the surface. It declares no bindings or entry points, may declare one
+     * `var<uniform>` of a struct it declares, and reads `lumen.time`, `lumen.frame` and
+     * `lumen.resolution`. Empty draws the material as it is. Unlike the other params it can't be
+     * an expression, and a `shadow_catcher` can't have one. A source is at most 262144 bytes
+     * (256 KiB).
+     */
+    readonly shader?: string;
     /**
      * Shows nothing but the shadows falling on it, as transparent black that darkens what the
      * render is composited over by as much light as the shadows take away, times the colour's
@@ -3166,6 +3230,11 @@ export interface Material3dNode extends CompositionNodeBase<"material_3d"> {
      * footage behind it.
      */
     readonly shadow_catcher?: ExpressionValue<boolean>;
+    /**
+     * The surface shader's uniform struct field values by name, as `wgsl_shader`'s `uniforms`
+     * takes them; unset fields are zero. Colours arrive in linear light.
+     */
+    readonly uniforms?: ShaderUniforms;
     /** Shows the base colour as is, ignoring lights. */
     readonly unlit?: ExpressionValue<boolean>;
     /**
@@ -3766,6 +3835,19 @@ export interface Render2dNode extends CompositionNodeBase<"render_2d"> {
 export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
   readonly params?: {
     /**
+     * How much corners, creases and the ground under objects darken where nearby surfaces keep out
+     * the light from all around, the `environment` and ambient lights: 0 is none, 1 as much as
+     * they do. It is found from what the camera sees, so things out of view or behind others hide
+     * none. Blended surfaces neither hide light nor darken. `path_tracing` finds what light
+     * reaches by itself and ignores it.
+     */
+    readonly ambient_occlusion?: ExpressionValue<number>;
+    /**
+     * How far away, in world units, a surface can be and still hide light with
+     * `ambient_occlusion`.
+     */
+    readonly ambient_occlusion_radius?: ExpressionValue<number>;
+    /**
      * Distance from the camera, in world units, that `depth` output maps to 1, and past which it
      * stays 1. 0 uses the camera's `far`, which spreads the 0 to 1 range thin over a scene much
      * nearer than it.
@@ -3778,9 +3860,11 @@ export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
     readonly depth_near?: ExpressionValue<number>;
     /**
      * Views through the camera's lens averaged for its depth of field, each a draw of the scene
-     * at the supersampled size: more is a smoother blur. Does nothing while the camera's `f_stop`
-     * is 0 or its projection is orthographic, and at 1. The `depth` and `normal` outputs are
-     * drawn from the centre of the lens, sharp.
+     * at the supersampled size: more is a smoother blur. They are averaged as light and then tone
+     * mapped, so a highlight brighter than white blurs at its full brightness, while unlit rasters
+     * and the fog keep their colours. Does nothing while the camera's `f_stop` is 0 or its
+     * projection is orthographic, and at 1. The `depth` and `normal` outputs are drawn from the
+     * centre of the lens, sharp.
      */
     readonly dof_samples?: ExpressionValue<number>;
     /**
@@ -3835,6 +3919,31 @@ export interface Render3dNode extends CompositionNodeBase<"render_3d"> {
      * read with one walk of the scene, the colour and mattes with one draw of it.
      */
     readonly output?: Render3dOutput;
+    /**
+     * How many times light bounces between surfaces with `path_tracing`. 0 is direct light alone,
+     * without reflections.
+     */
+    readonly path_bounces?: ExpressionValue<number>;
+    /**
+     * Removes the noise `path_samples` leaves, with Intel Open Image Denoise where it is
+     * installed. Where it isn't, the noise stays, with a `scene.denoiser_unavailable` warning.
+     */
+    readonly path_denoise?: boolean;
+    /**
+     * Paths traced through each pixel with `path_tracing`: more is less noise, at a cost that
+     * grows with it. Halving the noise takes four times as many.
+     */
+    readonly path_samples?: ExpressionValue<number>;
+    /**
+     * Path traces the colour, on GPUs with hardware ray tracing: surfaces reflect each other,
+     * light bounces between them, and rect lights cast shadows that soften with distance. It draws
+     * the same materials, lights, environment and lens, and antialiases and blurs with
+     * `path_samples` in place of `supersample` and `dof_samples`. Where it can't, on another GPU
+     * or a scene with surface shaders, projected textures or GPU particles, the scene is drawn as
+     * it is without, with a `scene.path_tracing_unavailable` warning. The browser preview always
+     * draws it that way, without one.
+     */
+    readonly path_tracing?: boolean;
     /**
      * Renders this many times wider and taller, then averages down, to antialias edges. Shading
      * costs about its square, soft shadows far less: the samples of a pixel share its shadow
@@ -4503,7 +4612,8 @@ export interface WgslShaderNode extends CompositionNodeBase<"wgsl_shader"> {
      * Its entry point must be `@compute @workgroup_size(8, 8, 1) fn cs_main(...)`. The prelude
      * provides inputs, `input_sampler`, `output` and `lumen`, which holds `resolution`,
      * `render_scale`, `time`, `frame`, and from the `camera` input `view`, `projection` and
-     * `camera_position`. A source is at most 262144 bytes (256 KiB).
+     * `camera_position`. A source is at most 262144 bytes (256 KiB). A literal source that can't
+     * read `time` or `frame` is drawn once while its inputs and uniforms hold still.
      */
     readonly shader?: ExpressionValue<string>;
     /**
@@ -4832,7 +4942,7 @@ export interface NodeInputPortNameByKind {
   readonly "lens_distortion": "source";
   readonly "levels": "source";
   readonly "light_3d": never;
-  readonly "material_3d": "projector" | "texture";
+  readonly "material_3d": "metallic_map" | "normal_map" | "projector" | "roughness_map" | "texture";
   readonly "media_in": never;
   readonly "media_output": "source";
   readonly "merge": "base" | "mask" | "overlay";
@@ -5104,7 +5214,7 @@ export interface NodeInputPortKindByKind {
   readonly "lens_distortion": { readonly "source": "raster" };
   readonly "levels": { readonly "source": "raster" };
   readonly "light_3d": {};
-  readonly "material_3d": { readonly "texture": "raster"; readonly "projector": "scene" };
+  readonly "material_3d": { readonly "texture": "raster"; readonly "projector": "scene"; readonly "roughness_map": "raster"; readonly "metallic_map": "raster"; readonly "normal_map": "raster" };
   readonly "media_in": {};
   readonly "media_output": { readonly "source": "raster" };
   readonly "merge": { readonly "base": "raster"; readonly "overlay": "raster"; readonly "mask": "raster" };
@@ -5698,7 +5808,7 @@ export const nodeInputPorts = {
   /**
    * How a surface responds to light, for the 3D objects it is wired into through their `material`
    * input. One `material_3d` can be wired to any number of objects, which then share its params,
-   * so changing it changes them all. Every param but `alpha_mode` takes an expression.
+   * so changing it changes them all. Every param but `alpha_mode` and `shader` takes an expression.
    * Objects with no material wired in use a lit, single-sided white one; an `image_plane_3d` uses
    * an unlit, double-sided one. A raster wired into `texture` shows on a `shape_3d`, multiplied by
    * `color`, through the texture coordinates `shape_3d` describes, and on a `model_3d` through
@@ -5707,6 +5817,15 @@ export const nodeInputPorts = {
    * the material blends or masks, through `opacity` or the colour's alpha. Wired into a `text_3d`,
    * `extrude_3d` or `lathe_3d`, a material with a texture fails the render, unless it has a
    * `projector`; an `image_plane_3d` shows its own source and fails with either.
+   * 
+   * `roughness_map`, `metallic_map` and `normal_map` show wherever `texture` can, through the same
+   * texture coordinates and as `sampling` says, with or without a `texture`. With a `projector`
+   * they still read the object's own texture coordinates, so on a `text_3d`, `extrude_3d` or
+   * `lathe_3d` they fail as a `texture` without one does. A map reads each channel as a hex colour
+   * writes it, so `#808080` is 0.5 and an image of a normal map reads back the values it stores.
+   * The red of `roughness_map` and `metallic_map` multiplies `roughness` and `metallic`, as
+   * `texture` multiplies `color`. `normal_map` follows glTF, red to the right and green up the
+   * image, and `normal_scale` sets how far it tilts. Unlit materials ignore the maps.
    * 
    * A scene wired into `projector` projects the `texture` from its camera, chosen as `render_3d`
    * would choose it, in place of texture coordinates, so it shows on any object but an image
@@ -5723,7 +5842,7 @@ export const nodeInputPorts = {
    * material is unlit and double-sided, with the opaque objects so it orders correctly where cards
    * cross. As a glTF `MASK` material does, it shows only the texels that reach `alpha_cutoff`.
    */
-  "material_3d": { "texture": { kind: "raster", optional: true, variadic: false }, "projector": { kind: "scene", optional: true, variadic: false } },
+  "material_3d": { "texture": { kind: "raster", optional: true, variadic: false }, "projector": { kind: "scene", optional: true, variadic: false }, "roughness_map": { kind: "raster", optional: true, variadic: false }, "metallic_map": { kind: "raster", optional: true, variadic: false }, "normal_map": { kind: "raster", optional: true, variadic: false } },
   /** Binds an external image or video frame as a GPU texture. */
   "media_in": {},
   /**

@@ -283,25 +283,35 @@ fn hex([r, g, b]: [i32; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
+/// The surface shader colouring a copy as `tinted_row` tints it, from `in.instance`.
+const TINT_BY_INDEX: &str = "fn surface(in: SurfaceInput, material: Surface) -> Surface {
+    let i = f32(in.instance);
+    let c = vec3<f32>(i * 85.0, 255.0 - i * 85.0, 128.0) / 255.0;
+    let linear = select(c / 12.92, pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c > vec3<f32>(0.04045));
+    var out = material;
+    out.base_color = vec4<f32>(linear, material.base_color.a);
+    return out;
+}";
+
 /// Four unlit boxes of `opacity` in a row: copies tinted by their index by an `instance_3d`, or
-/// each with its tint as the colour of its material by hand.
-fn tinted_row(instanced: bool, opacity: f64) -> crate::support::Scene {
+/// coloured by it by a surface shader with the second copy mirrored, or each with its tint as the
+/// colour of its material by hand.
+fn tinted_row(instanced: bool, shaded: bool, opacity: f64) -> crate::support::Scene {
     let tint = |i: i32| [i * 85, 255 - i * 85, 128];
     let x = |i: i32| (f64::from(i) - 1.5) * 0.4;
     if instanced {
+        let mut material = json!({ "unlit": true, "opacity": opacity });
+        let mut params = json!({ "count": 4, "position": "=vec3((instance - 1.5) * 0.4, 0, 0)" });
+        if shaded {
+            material["shader"] = json!(TINT_BY_INDEX);
+            params["scale"] = json!("=if(instance == 1, vec3(-1, 1, 1), vec3(1, 1, 1))");
+        } else {
+            params["tint"] = json!("=rgb(instance * 85, 255 - instance * 85, 128)");
+        }
         return render_3d(vec![
-            json!({ "id": 9, "type": "material_3d",
-                    "params": { "unlit": true, "opacity": opacity } }),
+            json!({ "id": 9, "type": "material_3d", "params": material }),
             with_material(shape(1, json!({ "size": [0.3, 0.3, 0.3] })), 9),
-            instance(
-                2,
-                1,
-                json!({
-                    "count": 4,
-                    "position": "=vec3((instance - 1.5) * 0.4, 0, 0)",
-                    "tint": "=rgb(instance * 85, 255 - instance * 85, 128)",
-                }),
-            ),
+            instance(2, 1, params),
         ]);
     }
     let mut nodes = Vec::new();
@@ -322,18 +332,22 @@ fn tinted_row(instanced: bool, opacity: f64) -> crate::support::Scene {
 
 #[test]
 fn tinted_copies_draw_as_the_same_boxes_coloured_by_hand() {
-    check(vec![
-        Case::new(
-            "opaque copies, drawn from the instance buffer",
-            tinted_row(true, 1.0),
-            Expect::Matches(tinted_row(false, 1.0).into()),
-        ),
-        Case::new(
-            "blended copies, drawn one by one",
-            tinted_row(true, 0.5),
-            Expect::Matches(tinted_row(false, 0.5).into()),
-        ),
-    ]);
+    // A surface shader reads each copy's own index, whichever way the copies are drawn.
+    let mut cases = Vec::new();
+    for shaded in [false, true] {
+        let by = if shaded { ", coloured by a shader" } else { "" };
+        cases.push(Case::new(
+            format!("opaque copies, drawn from the instance buffer{by}"),
+            tinted_row(true, shaded, 1.0),
+            Expect::Matches(tinted_row(false, false, 1.0).into()),
+        ));
+        cases.push(Case::new(
+            format!("blended copies, drawn one by one{by}"),
+            tinted_row(true, shaded, 0.5),
+            Expect::Matches(tinted_row(false, false, 0.5).into()),
+        ));
+    }
+    check(cases);
 }
 
 #[test]

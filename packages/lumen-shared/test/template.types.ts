@@ -148,3 +148,22 @@ const exposed: {
   readonly props: { readonly photo: { readonly type: "asset"; readonly kind: "image" } };
 } = card;
 void exposed;
+
+const intro = defineComposition({
+  name: "intro",
+  timeline: { fps: 30, duration_frames: 90 },
+  build: (c) => c.addNode({ type: "background" }),
+});
+const body = defineComposition({
+  name: "body",
+  timeline: { fps: 24, duration_seconds: 2 },
+  props: { title: prop.string() },
+  build: (c) => c.addNode({ type: "background" }),
+});
+// A number whether the length was given in frames or seconds, without a check or cast.
+export const reelFrames = [intro, body].reduce(
+  (total, film) => total + film.template.timeline.duration_frames,
+  0,
+);
+// @ts-expect-error a definition without a timeline has an optional one
+void plain.template.timeline.duration_frames;

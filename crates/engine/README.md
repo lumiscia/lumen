@@ -481,6 +481,12 @@ or without `range_end_seconds` the `duration_seconds × speed` the clip covers. 
 `pan`, from -1 to 1, pans as the Web Audio stereo panner pans a stereo source: towards one side,
 that side's channel takes in the other on an equal-power curve, so a centred clip is unchanged.
 
+Clips sum into the mix. Where the sum would pass full scale, both channels are turned down
+together, smoothly over 10 ms either side of the peak, rather than cut off, so a loud moment dips
+the mix a little instead of crackling. The gain at a sample depends only on the mix within those
+10 ms, so a render that starts partway through matches the same part of a whole one, and a mix
+that never passes full scale is unchanged. The mix is silent from the end of the timeline.
+
 `audio::plan` compiles each audio timeline once, places clips by sample, and evaluates only
 animated gains every 512 samples, moving linearly in between, into segments that
 `audio::AudioMixer` plays. The browser preview plays the same plan, so
@@ -500,6 +506,19 @@ throughout); past that it fails with `audio.limit`. The preview's plan of the wh
 most about 3 hours (1,048,576 intervals) and holds at most 200,000 segments, which an animated
 gain adds one of every 512 samples to; past either, loading the preview fails with
 `audio.limit`.
+
+### Audio levels
+
+`audio_level('music', time, low_hz, high_hz)` reads how loud the audio or video asset `music` is
+`time` seconds into the source, from 0 to 1: the RMS over 50 ms centred on `time`, as a fraction
+of the loudest 50 ms of that source in the band, with the channels added as power. `time`
+defaults to the scope's `time` and the band to the whole range; times outside the source and
+silence give 0. The asset and band are literals. `audio::level_requests` lists what a composition
+reads, and a render's `LocalMediaStore::analyse_levels` decodes each source once, before the
+first frame, feeding `audio::LevelAnalyser`, a second-order Butterworth high-pass and low-pass per
+band with one level per 10 ms hop, interpolated linearly. The browser preview feeds the same
+analyser from the sound it decoded; a store that hasn't analysed a source reads 0 there
+(`MediaStore::audio_levels`). Audio gains and timing expressions can't call it.
 
 ## 3D depth and normals
 
@@ -743,6 +762,8 @@ the engine's own reads and in FFmpeg's, while opening and while decoding) is a `
 | `font.no_outlines`                   | warning  | render        | A `text_2d` or `text_3d` node's glyphs have no outlines, such as colour emoji, so they are left out.                                                                                                                                                                                                                                         |
 | `scene.shadow_limit`                 | warning  | render        | A `render_3d` scene has more than 8 lights casting shadows, so those past the first 8 cast none.                                                                                                                                                                                                                                             |
 | `scene.matte_unused`                 | warning  | render        | A `render_3d`'s `mattes` lists a name no object of its scene takes, so that channel of its `matte` output is 0.                                                                                                                                                                                                                              |
+| `scene.path_tracing_unavailable`     | warning  | render        | A `render_3d` asks for `path_tracing`, which the GPU can't do or its scene can't be drawn with, so it is rasterized.                                                                                                                                                                                                                         |
+| `scene.denoiser_unavailable`         | warning  | render        | A `render_3d` asks for `path_denoise` where Open Image Denoise isn't installed, so its noise stays.                                                                                                                                                                                                                                          |
 | `scene.model_primitives_skipped`     | warning  | render        | A `model_3d`'s model has points, lines, or triangle strips or fans, which aren't drawn.                                                                                                                                                                                                                                                      |
 | `scene.model_variant_unknown`        | warning  | render        | A `model_3d`'s `variant` names a material variant its model lacks, so it shows its default materials.                                                                                                                                                                                                                                        |
 | `media.color_unsupported`            | warning  | render        | A video's colour tags name a transfer or primaries the engine doesn't convert, so it renders as SDR or BT.709 in their place, or an image's ICC profile can't be honoured, so it renders as sRGB.                                                                                                                                            |
@@ -767,6 +788,7 @@ the engine's own reads and in FFmpeg's, while opening and while decoding) is a `
 | `render.ambiguous_node_frame`        | error    | render        | A node's param was asked for at a frame at which the node is evaluated at several frames of its own, through clips with different timing, a time remap or a motion blur.                                                                                                                                                                     |
 | `render.invalid_output_type`         | error    | render        | A node's output had the wrong type for its reader.                                                                                                                                                                                                                                                                                           |
 | `render.gpu`                         | error    | render        | The GPU failed: the device, its queue or a driver. Nothing the composition says causes it, so trying again may succeed.                                                                                                                                                                                                                      |
+| `render.out_of_memory`               | error    | render        | The GPU ran out of memory, or passed the limit set by `LUMEN_GPU_MEMORY_LIMIT_PERCENT`. Render at a lower scale, use smaller images and models, or run fewer renders at once.                                                                                                                                                                |
 | `render.limit`                       | error    | render        | The composition needs more than the device or engine allows, such as a frame whose data is too large for the device's buffers or a video frame larger than its texture limit.                                                                                                                                                                |
 | `render.internal`                    | error    | render        | The engine, or a host's resolver or render target, broke a contract the render relies on, such as a poisoned lock or a stale recorded frame uploaded. Not the composition's fault. Trying again helps only for fonts that kept loading, which stay loaded for the next render.                                                               |
 | `render.too_deeply_nested`           | error    | check, render | A node is more than 48 nodes deep, counting through clips. Flatten the chain: put many layers in one `multimerge` instead of chaining `merge`s, and combine consecutive transforms or adjustments.                                                                                                                                           |
@@ -781,7 +803,7 @@ The `render` feature adds `lumen_engine::render`: a composition to an MP4, MOV o
 lumen-engine = { version = "0.8", features = ["render", "vulkan"] }
 ```
 
-The library reads no environment variables. A `RenderConfig` holds what renders take from the host, and `lumen` and `lumen-server` build it from their flags and environment: `font_dir` from `--font-dir` or `LUMEN_FONT_DIR`, `hardware_decode` from `LUMEN_HARDWARE_DECODE`, `gpu` (a `GpuSettings`) from `GpuSettings::from_env()`, which reads `WGPU_BACKEND`, `WGPU_POWER_PREF`, `LUMEN_GPU_FORCE_FALLBACK_ADAPTER` and the other wgpu variables, and `temp_dir`, where `render_project` keeps its output while encoding, from `std::env::temp_dir()`. Its default has no font directory, decodes video on the CPU, picks the high-performance adapter on any backend and leaves the temporary directory to the system, which reads `TMPDIR`. `RenderOptions::media_root` defaults to the current directory.
+The library reads no environment variables. A `RenderConfig` holds what renders take from the host, and `lumen` and `lumen-server` build it from their flags and environment: `font_dir` from `--font-dir` or `LUMEN_FONT_DIR`, `hardware_decode` from `LUMEN_HARDWARE_DECODE`, `gpu` (a `GpuSettings`) from `GpuSettings::from_env()`, which reads `WGPU_BACKEND`, `WGPU_POWER_PREF`, `LUMEN_GPU_FORCE_FALLBACK_ADAPTER`, `LUMEN_GPU_MEMORY_LIMIT_PERCENT`, `LUMEN_OIDN_DIR` and the other wgpu variables, and `temp_dir`, where `render_project` keeps its output while encoding, from `std::env::temp_dir()`. Its default has no font directory, decodes video on the CPU, picks the high-performance adapter on any backend and leaves the temporary directory to the system, which reads `TMPDIR`. `RenderOptions::media_root` defaults to the current directory.
 
 Without `RenderOptions::encoder`, a render resolves the built-in quality presets. `lumen` and `lumen-server` also let `LUMEN_VIDEO_ENCODER` pin an encoder, through `QualityRequest::with_env_encoder()` in `lumen-ffmpeg`; embedders pin one by passing `RenderOptions::encoder` themselves.
 

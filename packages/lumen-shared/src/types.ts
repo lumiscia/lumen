@@ -745,6 +745,32 @@ export interface WgslShader<TUniforms extends WgslUniforms> {
   ) => NodeInput<"wgsl_shader">;
 }
 
+export interface SurfaceShaderOptions<TUniforms extends WgslUniforms> {
+  /** As in `wgslShader`: with a name, materials use the shader as `shader:<name>`. */
+  readonly name?: string;
+  readonly uniforms?: TUniforms;
+  /**
+   * WGSL that defines `fn surface(in: SurfaceInput, material: Surface) -> Surface` and reads
+   * `uniforms.<name>`; the struct is appended. The `material_3d` docs describe both types.
+   */
+  readonly shader: string;
+}
+
+/** A `material_3d`'s params besides its shader and uniforms, with its other node fields. */
+export type SurfaceMaterialInput = Omit<NodeInput<"material_3d">, "type" | "params"> & {
+  readonly params?: Omit<NonNullable<NodeInput<"material_3d">["params"]>, "shader" | "uniforms">;
+};
+
+export interface SurfaceShader<TUniforms extends WgslUniforms> {
+  /** The full shader source: `shader`, then the generated `Uniforms` struct. */
+  readonly source: string;
+  /** A `material_3d` running this shader with `values` as its uniforms. */
+  readonly material: (
+    values?: WgslUniformValues<TUniforms>,
+    input?: SurfaceMaterialInput,
+  ) => NodeInput<"material_3d">;
+}
+
 /** The value types a template prop can declare. */
 export type PropType = CompositionPropDeclaration["type"];
 
@@ -848,6 +874,7 @@ export type SourceOutput<TSource extends NodeSource<TemplateOutput>> = [TSource]
 interface TemplateSettings<
   TAssets extends AssetRefRecord,
   TDefinitions extends readonly AnyCompositionDefinition[],
+  TTimeline extends TemplateTimelineInput | undefined,
 > {
   /** The template's key in `compositions`. */
   readonly name: string;
@@ -861,7 +888,7 @@ interface TemplateSettings<
    * Defaults to the timeline of the composition the template is placed in, and `fps` to its fps.
    * `duration_seconds` needs `fps`.
    */
-  readonly timeline?: TemplateTimelineInput;
+  readonly timeline?: TTimeline;
   /** Registered on the root together with this definition. */
   readonly functions?: readonly FunctionDefinition[];
   readonly audio?: AudioInput;
@@ -872,7 +899,8 @@ export interface CompositionDefinitionOptions<
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = AssetRefRecord,
   TDefinitions extends readonly AnyCompositionDefinition[] = readonly AnyCompositionDefinition[],
-> extends TemplateSettings<TAssets, TDefinitions> {
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
+> extends TemplateSettings<TAssets, TDefinitions, TTimeline> {
   readonly props?: TProps;
   readonly root?: never;
   /** Returns the template's raster or scene, optionally adding nodes to its own graph. */
@@ -884,7 +912,8 @@ export interface RootDefinitionOptions<
   TSource extends NodeSource<TemplateOutput> = NodeSource<"raster">,
   TAssets extends AssetRefRecord = AssetRefRecord,
   TDefinitions extends readonly AnyCompositionDefinition[] = readonly AnyCompositionDefinition[],
-> extends TemplateSettings<TAssets, TDefinitions> {
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
+> extends TemplateSettings<TAssets, TDefinitions, TTimeline> {
   readonly props?: DefinedProps<TProps>;
   readonly root: Exclude<TSource, number>;
   readonly build?: never;
@@ -959,12 +988,25 @@ export interface AnyCompositionDefinition<TAssets extends AssetRefRecord = Asset
   readonly compositions: Readonly<Record<string, AnyCompositionDefinition>>;
 }
 
+/**
+ * A template's JSON. When the definition was given a `timeline`, the template has one whose
+ * `duration_frames` is a number, whether it was set in frames or in seconds.
+ */
+export type DefinitionTemplate<TTimeline extends TemplateTimelineInput | undefined> =
+  undefined extends TTimeline
+    ? CompositionTemplate
+    : Omit<CompositionTemplate, "timeline"> & {
+        readonly timeline: { readonly duration_frames: number; readonly fps?: number };
+      };
+
 export interface CompositionDefinition<
   TProps extends PropDeclarations = PropDeclarations,
   TOutput extends ClipOutput = "raster",
   TAssets extends AssetRefRecord = AssetRefRecord,
+  TTimeline extends TemplateTimelineInput | undefined = TemplateTimelineInput | undefined,
 > extends AnyCompositionDefinition<TAssets> {
   readonly props: TProps;
+  readonly template: DefinitionTemplate<TTimeline>;
   /**
    * A `clip` node playing the template, which outputs what the template does. The composition or
    * definition it is added to must list this definition in `compositions`. A template with asset

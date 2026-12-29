@@ -1102,6 +1102,11 @@ pub enum RenderError {
     #[code("render.gpu")]
     #[error("GPU render failed: {details}")]
     Gpu { details: String },
+    /// The device has no memory left for what the composition draws, or none under the limit the
+    /// host set.
+    #[code("render.out_of_memory")]
+    #[error("the GPU ran out of memory: {details}")]
+    OutOfMemory { details: String },
     /// The composition needs more than the device or the engine allows, such as a frame whose data
     /// doesn't fit the device's buffers.
     #[code("render.limit")]
@@ -1129,7 +1134,7 @@ impl RenderError {
         Self::evaluating_kind(crate::node::Node::id(node), node.kind_name(), details)
     }
 
-    fn evaluating_kind(
+    pub(crate) fn evaluating_kind(
         node_id: NodeId,
         node_kind: &'static str,
         details: impl Into<String>,
@@ -1152,6 +1157,7 @@ impl RenderError {
             | Self::TooDeeplyNested { at, .. } => Some(at),
             Self::FrameOutOfRange { .. }
             | Self::Gpu { .. }
+            | Self::OutOfMemory { .. }
             | Self::Limit { .. }
             | Self::Internal { .. } => None,
         }
@@ -1213,6 +1219,15 @@ pub enum WarningKind {
     #[code("scene.matte_unused")]
     #[error("no object takes the matte `{name}`, so its channel of the matte output is 0")]
     MatteUnused { name: String },
+    /// A `render_3d` asks for `path_tracing` that its GPU or its scene can't be drawn with, so it
+    /// is drawn without.
+    #[code("scene.path_tracing_unavailable")]
+    #[error("drawn without path tracing, as {reason}")]
+    PathTracingUnavailable { reason: &'static str },
+    /// A `render_3d` asks for `path_denoise` where the denoiser isn't installed, so its noise stays.
+    #[code("scene.denoiser_unavailable")]
+    #[error("drawn without denoising, as Open Image Denoise isn't available: {reason}")]
+    DenoiserUnavailable { reason: String },
     /// A video's colour tags name a transfer or primaries the renderer doesn't convert, so it reads
     /// as SDR or BT.709 in their place, or an image's embedded ICC profile can't be honoured, so it
     /// reads as sRGB.
@@ -1278,7 +1293,10 @@ impl WarningKind {
         match self {
             Self::FontFallback { .. } => Some("text"),
             Self::NoOutlines { .. } => None,
-            Self::ShadowLimit { .. } | Self::MatteUnused { .. } => Some("render_3d"),
+            Self::ShadowLimit { .. }
+            | Self::MatteUnused { .. }
+            | Self::PathTracingUnavailable { .. }
+            | Self::DenoiserUnavailable { .. } => Some("render_3d"),
             Self::UnsupportedColor { .. } | Self::ImageReduced { .. } => Some("media_in"),
             Self::ModelPrimitivesSkipped { .. } | Self::ModelVariantUnknown { .. } => {
                 Some("model_3d")
@@ -1301,6 +1319,8 @@ impl WarningKind {
             | Self::SilentComposition { name } => Some(name),
             Self::NoOutlines { .. }
             | Self::ShadowLimit { .. }
+            | Self::PathTracingUnavailable { .. }
+            | Self::DenoiserUnavailable { .. }
             | Self::ModelPrimitivesSkipped { .. }
             | Self::ModelVariantUnknown { .. } => None,
         }

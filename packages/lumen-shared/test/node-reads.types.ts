@@ -22,6 +22,7 @@ is<Is<typeof camera.props.position, Expr<Vec3Value>>>();
 
 n.text({ font_size: title.props.font_size.mul(0.5), position: handle.props.position });
 textWidth(title).add(textHeight(handle));
+textWidth(title, "Lu").add(textHeight(handle, title.props.font_family));
 textWidth("Sale", 64);
 
 // A paint, text content and an enum read as no value, nothing in plain spans and an index.
@@ -35,5 +36,7 @@ void title.props.alignment_horizontal;
 n.text({ font_size: title.props.position });
 // @ts-expect-error only text and text_2d nodes are measured
 textWidth(n.blur({ source: title }));
-// @ts-expect-error a measured node takes no other arguments
+// @ts-expect-error a measured node takes only text to measure in its style
 textWidth(title, 64);
+// @ts-expect-error a measured node takes no font params
+textWidth(title, "Lu", 64);

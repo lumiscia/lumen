@@ -23,7 +23,8 @@ function framesArg(frames: FrameRange | undefined): string | undefined {
   return `${frames.start ?? ""}..${frames.end ?? ""}`;
 }
 
-export function renderArgs(options: RenderOptions): string[] {
+/** `report` is the file `lumen` writes its warnings to. */
+export function renderArgs(options: RenderOptions, report?: string): string[] {
   return [
     "render",
     "-",
@@ -47,6 +48,7 @@ export function renderArgs(options: RenderOptions): string[] {
       ["--jpeg-quality", options.jpegQuality],
       ["--alpha", options.alpha],
       ["--scale", options.scale],
+      ["--report", report],
     ]),
     ...(options.profileNodes === true
       ? ["--profile-nodes" satisfies Flags<"render">[number][0]]
@@ -67,7 +69,8 @@ export function checkArgs(options: CheckOptions): string[] {
   ];
 }
 
-export function previewArgs(options: PreviewOptions): string[] {
+/** `report` is the file `lumen` writes its warnings to. */
+export function previewArgs(options: PreviewOptions, report?: string): string[] {
   return [
     "preview",
     "-",
@@ -81,6 +84,7 @@ export function previewArgs(options: PreviewOptions): string[] {
       ["--assets", options.assets],
       ["--font-dir", options.fontDir],
       ["--max-text-glyphs", options.maxTextGlyphs],
+      ["--report", report],
     ]),
   ];
 }

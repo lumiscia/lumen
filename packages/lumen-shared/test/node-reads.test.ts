@@ -85,20 +85,22 @@ describe("expressions reading nodes", () => {
       n.shape_2d({
         width: textWidth(title).add(40),
         height: textHeight(outline),
-        position: expr`vec2(${textWidth(outline)}, 0)`,
+        position: expr`vec2(${textWidth(outline)}, ${textHeight(title, "Lu")})`,
+        border_radius: e.text_width(title, e.concat("Lu", "me")),
       }),
     );
 
     expect(composition.toJSON().nodes.find((node) => node.id === box.id)?.params).toEqual({
       width: "=(text_width(node(1)) + 40)",
       height: "=text_height(node(0))",
-      position: "=vec2(text_width(node(0)), 0)",
+      position: "=vec2(text_width(node(0)), text_height(node(1), 'Lu'))",
+      border_radius: "=text_width(node(1), concat('Lu', 'me'))",
     });
     expect(() => textWidth(n.blur({ source: title }) as never)).toThrow(
       "`textWidth` measures a `text` or `text_2d` node, not a `blur`.",
     );
     expect(() => (textWidth as (...args: unknown[]) => unknown)(title, 64)).toThrow(
-      "takes no other arguments",
+      "takes only the text to measure",
     );
   });
 

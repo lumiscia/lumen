@@ -3,7 +3,7 @@ use std::{fs, path::Path, time::Duration};
 use anyhow::{Context, Result};
 use clap::Parser;
 use lumen_engine::render::{
-    CancelToken, CheckReport, GpuSettings, ImageRender, LocalMediaStore, NodeTiming, RenderOutput,
+    CancelToken, CheckReport, ImageRender, LocalMediaStore, NodeTiming, RenderOutput,
     RenderProgress, RenderReport, RendererConfig, VideoRender,
 };
 use lumen_engine::{
@@ -15,6 +15,7 @@ use lumen_ffmpeg::VideoEncoderChoice;
 use tracing_subscriber::EnvFilter;
 
 mod args;
+mod denoiser;
 mod interrupt;
 mod output_plan;
 mod partial;
@@ -35,8 +36,8 @@ fn main() {
     lumen_ffmpeg::raise_open_file_limit();
     let result = match Cli::parse().command {
         Command::Check(args) => check(&args),
-        Command::Render(args) => run(&args).map(|()| true),
-        Command::Preview(args) => preview::preview(&args).map(|()| true),
+        Command::Render(args) => reporting(args.report.as_deref(), run(&args)),
+        Command::Preview(args) => reporting(args.report.as_deref(), preview::preview(&args)),
     };
     interrupt::Interrupt::end_like_the_signal();
     match result {
@@ -49,22 +50,59 @@ fn main() {
     }
 }
 
+/// `result`, once why it failed is in `report`, when `--report` gives one.
+fn reporting(report: Option<&Path>, result: Result<()>) -> Result<bool> {
+    if let Err(error) = &result {
+        let errors = failure_diagnostics(error);
+        if !errors.is_empty()
+            && let Err(unwritten) = write_report(report, errors)
+        {
+            eprintln!("{unwritten:#}");
+        }
+    }
+    result.map(|()| true)
+}
+
+/// Each error of a composition that didn't load, or the one a render ended with. Empty for a
+/// failure that has no code, such as a composition file that can't be read.
+fn failure_diagnostics(error: &anyhow::Error) -> Vec<Diagnostic> {
+    use lumen_engine::{error::LumenError, json::ParseError, render};
+
+    if let Some(parse) = find_cause::<ParseError>(error) {
+        return parse.diagnostics().to_vec();
+    }
+    let render = find_cause::<render::Error>(error);
+    let engine = render
+        .and_then(render::Error::engine_error)
+        .or_else(|| find_cause::<LumenError>(error));
+    let code = render.map(|error| error.code().as_str());
+    let Some(code) = code.or(engine.map(LumenError::code)) else {
+        return Vec::new();
+    };
+    vec![Diagnostic {
+        severity: Severity::Error,
+        code,
+        path: String::new(),
+        node: engine
+            .and_then(|engine| Diagnostic::from_error(engine, &serde_json::Value::Null).node),
+        message: format!("{error:#}"),
+    }]
+}
+
+fn find_cause<T: std::error::Error + Send + Sync + 'static>(error: &anyhow::Error) -> Option<&T> {
+    error.chain().find_map(|cause| cause.downcast_ref::<T>())
+}
+
 /// What a failed run prints: a composition that didn't load gives each of its errors as `check`
 /// does, and any other failure the engine's diagnostic code, when the engine failed, and the
 /// whole chain of causes.
 fn failure_line(error: &anyhow::Error) -> String {
-    let parse = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<lumen_engine::json::ParseError>());
-    if let Some(parse) = parse {
+    if let Some(parse) = find_cause::<lumen_engine::json::ParseError>(error) {
         let mut lines: Vec<String> = parse.diagnostics().iter().map(diagnostic_line).collect();
         lines.push(format!("lumen failed: {error}"));
         return lines.join("\n");
     }
-    let engine = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<lumen_engine::error::LumenError>());
-    match engine {
+    match find_cause::<lumen_engine::error::LumenError>(error) {
         Some(engine) => format!("lumen failed ({}): {error:#}", engine.code()),
         None => format!("lumen failed: {error:#}"),
     }
@@ -128,21 +166,30 @@ fn print_warnings(diagnostics: &[Diagnostic]) {
     }
 }
 
+/// Writes what a run warned of or failed with to `file`, when `--report` gives one.
+fn write_report(file: Option<&Path>, diagnostics: Vec<Diagnostic>) -> Result<()> {
+    let Some(file) = file else {
+        return Ok(());
+    };
+    fs::write(file, serde_json::to_vec(&CheckReport::new(diagnostics))?)
+        .with_context(|| format!("failed to write the report {}", file.display()))
+}
+
 fn run(args: &RenderArgs) -> Result<()> {
     let plan = args.plan()?;
-    let composition = load_composition(&args.source, true)?;
+    let (composition, mut warnings) = load_composition(&args.source, true)?;
     let render_plan = args.render_plan(&plan.output, &composition)?;
     let media_store = args.source.media_store()?.explaining_missing_sources();
     let renderer = RendererConfig {
-        gpu: GpuSettings::from_env(),
+        gpu: denoiser::gpu_settings(),
         render_scale: args.scale,
         max_text_glyphs: args.max_text_glyphs as usize,
         profile_nodes: args.profile_nodes,
     };
     let cancel = interrupt::Interrupt::install();
 
-    if let Some(choice) = render_plan.encoder {
-        return render_to_partial(&args.output, |partial| {
+    let found = if let Some(choice) = render_plan.encoder {
+        render_to_partial(&args.output, |partial| {
             render_video(
                 &composition,
                 media_store,
@@ -152,20 +199,23 @@ fn run(args: &RenderArgs) -> Result<()> {
                 &plan.output,
                 cancel,
             )
-        });
-    }
-    render_images(
-        &composition,
-        media_store,
-        &renderer,
-        &args.output,
-        &plan,
-        cancel,
-    )
+        })?
+    } else {
+        render_images(
+            &composition,
+            media_store,
+            &renderer,
+            &args.output,
+            &plan,
+            cancel,
+        )?
+    };
+    warnings.extend(found);
+    write_report(args.report.as_deref(), warnings)
 }
 
-/// Load the composition and its metadata. Only render reports document warnings.
-fn load_composition(source: &SourceArgs, warn: bool) -> Result<Composition> {
+/// Loads the composition and, when asked to `warn`, prints and returns its document's warnings.
+fn load_composition(source: &SourceArgs, warn: bool) -> Result<(Composition, Vec<Diagnostic>)> {
     use lumen_engine::json;
 
     let raw = source.read_composition()?;
@@ -173,17 +223,19 @@ fn load_composition(source: &SourceArgs, warn: bool) -> Result<Composition> {
     json::read_document(&raw)
         .and_then(|root| {
             let composition = json::parse_value_with_store(&root, &media_store)?;
-            if warn {
-                print_warnings(&json::check_composition(&composition, &root, None, None));
-            }
-            Ok(composition)
+            let warnings = match warn {
+                true => json::check_composition(&composition, &root, None, None),
+                false => Vec::new(),
+            };
+            print_warnings(&warnings);
+            Ok((composition, warnings))
         })
         .with_context(|| format!("failed to parse composition {}", source.composition_name()))
 }
 
 /// Writes each frame of the render as a file: the output path for a still, and for a sequence the
 /// output's name with the frame's number in the pattern. Each file is written beside its name and
-/// moved into place.
+/// moved into place. Returns the render's warnings.
 fn render_images(
     composition: &Composition,
     media_store: LocalMediaStore,
@@ -191,7 +243,7 @@ fn render_images(
     output: &Path,
     plan: &OutputPlan,
     cancel: CancelToken,
-) -> Result<()> {
+) -> Result<Vec<Diagnostic>> {
     let mut render = ImageRender::open(composition, media_store, renderer, &plan.output, cancel)?;
     let last_frame = render.frames().end - 1;
     if let Some(frames) = &plan.only {
@@ -229,7 +281,7 @@ fn render_images(
     }
     println!("{}", render_summary(&report));
     print_node_timing(&report);
-    Ok(())
+    Ok(report.diagnostics)
 }
 
 fn print_progress(progress: RenderProgress) {
@@ -252,7 +304,7 @@ fn render_video(
     choice: VideoEncoderChoice,
     render_output: &RenderOutput,
     cancel: CancelToken,
-) -> Result<()> {
+) -> Result<Vec<Diagnostic>> {
     let render = VideoRender::open(
         composition,
         media_store,
@@ -271,7 +323,7 @@ fn render_video(
     print_warnings(&report.diagnostics);
     println!("{}", render_summary(&report));
     print_node_timing(&report);
-    Ok(())
+    Ok(report.diagnostics)
 }
 
 /// How many nodes the breakdown by node lists.

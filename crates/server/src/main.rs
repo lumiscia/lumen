@@ -23,7 +23,7 @@ use lumen_engine::render::{
     self, ErrorCode, OutputFormat, RenderConfig, RenderOptions, RenderOutput, RenderProgress,
     SequenceLimits, render_project_to_path,
 };
-use lumen_engine::{composition::Composition, media::MediaBindings};
+use lumen_engine::{composition::Composition, diagnostic::Diagnostic, media::MediaBindings};
 use lumen_ffmpeg::VideoEncoderChoice;
 use lumen_server_api::ErrorCode as ApiErrorCode;
 
@@ -66,6 +66,8 @@ pub struct CompletedRender {
     pub file: ArtifactFile,
     pub format: OutputFormat,
     pub render_ms: u64,
+    /// The render's warnings, as a client sees them.
+    pub diagnostics: Vec<serde_json::Value>,
 }
 
 pub async fn execute_render_job<F>(
@@ -155,9 +157,9 @@ where
             on_progress(event);
         };
 
-        let format =
+        let written =
             render_project_to_path(&composition, &options, &destination, &mut progress_callback)?;
-        Ok((format, ArtifactFile::new(destination)))
+        Ok((written, ArtifactFile::new(destination)))
     })
     .await
     .map_err(|err| {
@@ -181,7 +183,7 @@ where
             media: client_media_failure(&error, &staged_path),
         }
     })?;
-    let (format, file) = rendered;
+    let (written, file) = rendered;
     let file = file.map_err(|error| {
         RenderJobError::new(
             ApiErrorCode::OutputIo,
@@ -205,8 +207,9 @@ where
 
     Ok(CompletedRender {
         file,
-        format,
+        format: written.format,
         render_ms,
+        diagnostics: client_warnings(written.diagnostics, &staged_path),
     })
 }
 
@@ -217,6 +220,14 @@ fn client_message(error: &render::Error, staged_path: &Path) -> String {
         .and_then(|engine| engine.media_failure())
         .map(|failure| failure.source.as_str());
     client_text(&error_chain(error), written, staged_path)
+}
+
+/// `warnings` as a client sees them, without any path of the server.
+fn client_warnings(mut warnings: Vec<Diagnostic>, staged_path: &Path) -> Vec<serde_json::Value> {
+    for warning in &mut warnings {
+        warning.message = client_text(&warning.message, Some(""), staged_path);
+    }
+    sanitized_diagnostics(&warnings)
 }
 
 /// The engine's media failure behind `error`, if any, with its details shown as
@@ -299,6 +310,19 @@ mod tests {
         assert_eq!(
             client_text("bad value at /nodes/1/params", None, staged),
             "bad value at /nodes/1/params"
+        );
+        // A warning can name a library the server looked for.
+        let warning = Diagnostic {
+            severity: lumen_engine::diagnostic::Severity::Warning,
+            code: "scene.denoiser_unavailable",
+            path: "/nodes/0".to_string(),
+            node: None,
+            message: "it isn't available: /opt/oidn/lib/libOpenImageDenoise.so.2: no such file"
+                .to_string(),
+        };
+        assert_eq!(
+            client_warnings(vec![warning], staged)[0]["message"],
+            "it isn't available: <path>: no such file"
         );
     }
 }

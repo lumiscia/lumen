@@ -62,6 +62,8 @@ pub struct AudioPlan {
     pub voices: Vec<AudioVoice>,
     pub segments: Vec<AudioSegment>,
     pub envelopes: Vec<Envelope>,
+    /// The root sample the timeline ends at. The mix is silent from there on.
+    pub end: u64,
 }
 
 /// A clip of a media file as one instance plays it: a clip of the root's timeline, or of a
@@ -160,7 +162,7 @@ pub(super) fn plan_within(
             )));
         }
     }
-    Ok(planner.finish())
+    Ok(planner.finish(composition))
 }
 
 #[cfg(test)]
@@ -221,7 +223,7 @@ pub(super) fn preview_plan_within(
             )));
         }
     }
-    Ok(planner.finish())
+    Ok(planner.finish(composition))
 }
 
 /// The root samples control intervals `first..=last` plan.
@@ -693,9 +695,9 @@ impl<'c, 'a> Planner<'c, 'a> {
         }
     }
 
-    /// The plan, its segments in the document order of their clips, so the mixer sums a sample
-    /// alike whatever range was planned.
-    fn finish(self) -> AudioPlan {
+    /// The plan of `composition`, its segments in the document order of their clips, so the mixer
+    /// sums a sample alike whatever range was planned.
+    fn finish(self, composition: &Composition) -> AudioPlan {
         let mut order = vec![0; self.plan.voices.len()];
         for (compiled, planned) in self.voices.iter().enumerate() {
             if let Some(planned) = planned {
@@ -705,6 +707,9 @@ impl<'c, 'a> Planner<'c, 'a> {
         let mut plan = self.plan;
         plan.segments
             .sort_by_key(|segment| (order[segment.voice], segment.start));
+        let timeline = composition.timeline();
+        plan.end =
+            frames_to_samples(f64::from(timeline.duration_frames), timeline.fps()).round() as u64;
         plan
     }
 

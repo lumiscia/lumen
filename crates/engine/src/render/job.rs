@@ -20,7 +20,9 @@ use super::{
     session::RenderSession,
 };
 
-const MEDIA_PREFETCH_LOOKAHEAD_FRAMES: u32 = 30;
+/// Decoded frames kept ready past the one drawn, for each source. Each takes a whole frame of memory
+/// when decoded on the CPU.
+const MEDIA_PREFETCH_LOOKAHEAD_FRAMES: u32 = 8;
 
 /// The FFmpeg Vulkan device on a renderer's own device, which video decoders and encoders share.
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -255,6 +257,10 @@ impl<'a> Job<'a> {
             &CancelToken,
         ) -> Result<(HeldRenderer, T), Error>,
     ) -> Result<(Self, T), Error> {
+        media
+            .analyse_levels(composition, &cancel)
+            .map_err(|err| Error::engine("failed to render", err))?;
+        cancel.check()?;
         let hardware_decode = media.video_options.prefer_hardware_decode;
         let needs = (encoder != GpuEncoder::Other).then_some(DeviceNeeds {
             decode: hardware_decode,
