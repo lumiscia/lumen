@@ -800,7 +800,7 @@ the engine's own reads and in FFmpeg's, while opening and while decoding) is a `
 The `render` feature adds `lumen_engine::render`: a composition to an MP4, MOV or WebM, a still or an image sequence on a GPU with FFmpeg, with media read from a directory on disk (`LocalMediaStore`) and fonts from a font directory and the system (`FontCatalog`). The `lumen` CLI and `lumen-server` render with it.
 
 ```toml
-lumen-engine = { version = "0.8", features = ["render", "vulkan"] }
+lumen-engine = { version = "0.9", features = ["render", "vulkan"] }
 ```
 
 The library reads no environment variables. A `RenderConfig` holds what renders take from the host, and `lumen` and `lumen-server` build it from their flags and environment: `font_dir` from `--font-dir` or `LUMEN_FONT_DIR`, `hardware_decode` from `LUMEN_HARDWARE_DECODE`, `gpu` (a `GpuSettings`) from `GpuSettings::from_env()`, which reads `WGPU_BACKEND`, `WGPU_POWER_PREF`, `LUMEN_GPU_FORCE_FALLBACK_ADAPTER`, `LUMEN_GPU_MEMORY_LIMIT_PERCENT`, `LUMEN_OIDN_DIR` and the other wgpu variables, and `temp_dir`, where `render_project` keeps its output while encoding, from `std::env::temp_dir()`. Its default has no font directory, decodes video on the CPU, picks the high-performance adapter on any backend and leaves the temporary directory to the system, which reads `TMPDIR`. `RenderOptions::media_root` defaults to the current directory.
