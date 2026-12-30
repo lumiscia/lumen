@@ -237,8 +237,8 @@ impl Recorder {
         drop(open);
         let submission = self.queue.submit([encoder.finish()]);
         self.stats.passes += self.passes.len() as u64;
-        self.rays.submitted = true;
         scope.finish()?;
+        self.rays.submitted = true;
         Ok(submission)
     }
 

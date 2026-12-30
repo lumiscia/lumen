@@ -31,7 +31,7 @@ pub struct MeshInstance {
 pub(super) struct Structures {
     pub(super) meshes: foldhash::HashMap<TriangleMesh, MeshStructure>,
     pub(super) scenes: Vec<RayScene>,
-    /// Whether the frame holding `scenes` was submitted.
+    /// Whether the frame begun last was submitted, with `scenes` or without.
     pub(super) submitted: bool,
 }
 
