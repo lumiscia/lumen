@@ -845,3 +845,45 @@ fn a_failed_or_aborted_program_batch_rolls_back_cleanly() {
     assert_eq!(recorder.stats().programs_created, 1);
     assert_eq!(recorder.stats().shader_modules_created, 1);
 }
+
+#[test]
+fn a_mesh_an_abandoned_frame_would_have_built_is_built_by_the_next() {
+    let (renderer, mut recorder) = setup();
+    if !recorder.traces_rays() {
+        eprintln!("skipped: this device can't trace rays");
+        return;
+    }
+    let mut buffer = || {
+        recorder.adopt_buffer(Arc::new(renderer.device.create_buffer(
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: 36,
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+                mapped_at_creation: false,
+            },
+        )))
+    };
+    let instance = MeshInstance {
+        mesh: TriangleMesh {
+            vertices: buffer(),
+            indices: buffer(),
+            first_index: 0,
+            index_count: 3,
+            stride: 12,
+            posed: false,
+        },
+        rows: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        mask: 0xff,
+    };
+
+    // A submitted frame that traces nothing comes before the abandoned one.
+    recorder.begin_frame();
+    recorder.submit().expect("submit");
+    recorder.end_frame();
+    recorder.begin_frame();
+    recorder.ray_scene(&[instance]);
+
+    recorder.begin_frame();
+    recorder.ray_scene(&[instance]);
+    recorder.submit().expect("submit");
+}

@@ -530,9 +530,9 @@ impl Recorder {
         self.passes.clear();
         self.host_work.clear();
         if !self.rays.scenes.is_empty() {
-            self.forget_ray_scenes();
             self.purge_groups(|res| matches!(res, KeyRes::RayScene(_)));
         }
+        self.forget_ray_scenes();
         if !self.buffer_lists.is_empty() || !self.texture_lists.is_empty() {
             self.buffer_lists.clear();
             self.texture_lists.clear();
